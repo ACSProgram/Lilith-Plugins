@@ -1,0 +1,122 @@
+# CSP 主色逆向记录
+
+目标：让外部进程读写 CLIP STUDIO PAINT 的颜色选择器主色（"当前前景色"）。
+结论日期：2026-12-05。适用版本：CSP EX 5.1.1.0 x64。本文只记录**已验证**的事实与**已排除**的方向，结论以本文为准，过程记录见 `docs/archive/`。
+
+## 1. 总结论
+
+- 官方没有颜色 API：SDK 只覆盖滤镜/文件插件，不暴露颜色选择器，也不提供 UI 扩展。
+- 可行路径是**进程内执行代码 + 调用 CSP 自己的颜色提交函数**，再由进程内的命名管道对进程外提供接口。这条路径已经做成产品（见 `docs/bridge.md`）。
+- 主色**不是**一个可直接读写的数值字段。面板上的 Lab/RGB 都是派生显示；真正的主色存在 `PWColorSelectionModel` 索引 0 的 `PWColorSaver` 里，必须通过 CSP 自己的读写函数访问。
+- 写颜色必须走 CSP 的"类型 1 更新包装函数"，由 CSP 提交状态并通知界面。直接写内存字段不会刷新调色板和画笔。
+- 版本锁定在 5.1.1.0：只使用模块内 RVA + 运行时重定位 + 代码签名校验，不依赖会话绝对地址。
+
+## 2. 环境事实
+
+| 项 | 值 |
+| --- | --- |
+| 版本 | CLIP STUDIO PAINT EX 5.1.1.0，x64，英文资源 + 中文界面 |
+| 安装目录 | `D:\Painting\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT` |
+| 插件目录 | `...\PlugIn\PAINT`（37 个滤镜 DLL + `.cfpi`/`.tgcpi` 文件插件） |
+| 进程结构 | 单进程，无子进程 |
+| 界面框架 | 自绘 `PW*` 控件框架，非 Win32 原生控件 |
+| 编译器 | VS 18 Community，`vcvars64.bat` |
+
+约束（长期有效）：不修改安装目录任何文件；所有 UI 操作由用户执行；逆向产物只放本项目。
+
+## 3. 插件体系：目录 DLL 能不能用
+
+### 3.1 机制事实
+
+- `PlugIn\PAINT` 下的 DLL 在 **CSP 启动时全部加载**，不需要点滤镜菜单。因此"把 DLL 放进插件目录"在机制上等于"启动时进入进程"。
+- 正版滤镜插件只有 1 个导出 `TriglavPluginCall`，带 CELSYS 数字签名与版本资源（5.1.2.0）。
+- 文件插件 `.cfpi` 导出 `FPWFilePlugInEntryPoint`。
+- 官方 SDK 服务面：Bitmap / Layer / Offscreen / Property / String / FilePath / ColorProfile / TextLayout / Stream。**没有颜色，也没有 UI 扩展**。
+
+### 3.2 目录实验记录（三次尝试）
+
+| 版本 | 内容 | 结果 |
+| --- | --- | --- |
+| v1 | 空导出 + 硬件断点 + VEH | 黑屏后 CSP 退出 |
+| v2 | 无导出、无版本资源、只读 | 被拒，提示"只有 PAINT 的最新版才能使用" |
+| v3 | 版本资源（5.1.2.0 / CELSYS）+ 导出 `TriglavPluginCall`，只读 | **加载成功**（日志出现 loaded），但 CSP 在启动流程中直接退出 |
+
+结论：版本资源 + 导出能过校验（不要求真实签名）；退出原因是 CSP 启动时会**调用** `TriglavPluginCall`，返回 0 让它解引用空结构而崩溃。所以目录方案要可用，必须让该导出**转发给正版插件的实现**（例如跳板转发到 `Zigzag.dll` 的 `TriglavPluginCall`，参数原样传递），同时后台起管道线程。该方案尚未验证。
+
+## 4. 内部对象模型
+
+- 用 MSVC RTTI 名称定位虚表，再按虚表指针在堆里找实例。RTTI 名字形如 `.?AVPWColorSelectionModel@Planeswalker@@`。运行时 RTTI 存在；早期"RTTI 搜索失败"是 PE `.rdata` 扫描边界处理错误，不是事实。
+- 已验证存在且可定位的对象：`PWColorSelectionModel`、`PWCurrentColorManager`、`PWColorSelectionController`、`PWColorSaver`、`PWColorHistoryManager`、`PWVault`、`PWApplicationColor`、`PWSmartColorBoxCtrl` / `PWColorBoxCtrl` / `PWColorPickerCtrl` / `PWColorCircleView`。
+- 定位手段：`research/tools/cspmem.py`（外部进程读写 + RTTI→vtable→实例）、`research/tools/resolve_vtable.py`（运行时 vtable 反查 RTTI 名）。
+- 动态验证手段：虚表槽 hook（把槽位改成注入 DLL 里的 thunk，记录参数后跳回）比硬件断点安全；硬件执行断点适合抓单次调用现场；写断点用于定位字段。
+
+## 5. 主色数据模型（已确认）
+
+### 5.1 状态布局
+
+- `PWColorSelectionModel +0x58` → `PWColorSaver` 数组，每项 `0x60` 字节。
+- `PWColorSelectionModel +0x70` → 当前索引：`0` = 主色，`1` = 子色。
+- 索引 0 的 saver 里，12 字节颜色载荷位于 `+0x38..+0x43`；实测 `tag=4 / flags=8`（type 4 路径）与 `type=1 / flags=1`（RGB 输入框路径）都出现过。
+
+### 5.2 读颜色
+
+- 入口：模块 RVA `0x1BFE280`，原型 `void(__fastcall*)(PWColorSaver*, uint8_t out[12])`。
+- 输出 3 个 32-bit 字，每个字内是**重复的 16-bit 通道值**（0..65535）。取低 16 位后按 0..65535 → 0..255 四舍五入。
+- 读索引 0 即主色。实测读回与 RGB 输入框显示逐值一致（例：`(214,201,228)`、`(91,177,43)`）。
+
+### 5.3 写颜色
+
+- 入口：模块 RVA `0x1C00B40`，即"按类型 1 构造 `PWColorSaver` 并提交到模型索引 0"的包装函数。
+- 输入 3 个 32-bit 通道字，每个由对应 8-bit 值的重复构成：`91 → 0x5B5B5B5B`（即 `b * 0x0101` 再高低半字重复）。
+- 调用后 CSP 自己更新模型状态、触发通知，调色板/画笔同源刷新。实测外部写入 `(120,80,200)` 后读回一致，再恢复原色也一致。
+
+### 5.4 type 4 路径（不要混用）
+
+- 主色 setter 链还包含 `0x1C002F0`（构造临时 saver 的封装）、`0x1C003E0`（比较并提交索引槽，更新 `+0xD4` 状态并通知）、`0x1C005C0`（type 4 模型更新入口，用户改色时被命中）、`0x1C00600`、`0x1C006E0`。
+- `0x1C005C0` 携带的 12 字节是**不透明载荷**（tag 4），不是 R,G,B 三个字节。把它当 HSL 或缓存回灌会量化漂移；把只读检查 `0x7FD7790` 的输出直接喂给 `0x1C005C0` 会让 CSP 退出（已发生一次）。**不要再试**。
+
+## 6. 误导路径与已排除项（避免重复劳动）
+
+1. **全内存数值搜索**：对 1.07~1.09 GB 已提交内存穷举 RGB(0..1 / 0..255 / linear)、Lab、XYZ、HSL、HSV、ICC 16 位等编码，全部 0 命中（只有噪声误报）。主色不是独立数值字段，此路不通。
+2. **内存快照差分**：单次改色 3~4 万个块变化，绝大多数是色轮/面板重绘缓冲；按对象图做 depth 4 差分也有约 250 个对象字节变化，全是 UI/分配器噪声。
+3. **ICC/PCS 缓冲**：XYZ 3×float、归一化 Lab 三元组（如 `+0x170/+0x140/+0x0` 命中的三处）是 `CIccApplyCmm` 转换缓存，改色时会重写，但**写它无效**，CSP 会重算覆盖。已彻底排除，不要当主状态或 setter。
+4. **vtable 槽批量 hook 已排除**：`PWApplicationColor` slots 11/16/19/26–39/45/46；`PWVault` 的共享 `PWView` 次级基类 slots 8–24；`PWColorSelectionModel` / `PWColorSetModel` slots 2–3、5–7；`PWColorSelectionController` slots 7/9；`PWCurrentColorManager` slots 3/4；picker / color box / smart color box / circle view / selection view 的 slot 0。这些探针安装后的实际改色都没有相关回调。
+5. **slot 0 不是通知入口**：旧判断有误。`PWColorBoxCtrl` / `PWSmartColorBoxCtrl` / `PWColorPickerCtrl` 的 slot 0 是带业务参数的虚函数，slot 1 才是删除析构。
+6. **命令/状态键不是执行入口**：`applicationchangemaincolor` 等共享注册器 `0x19E66C0` 只写命令描述符；`DrawColorMainRed/Green/Blue` 通过 `0x20E60B0` 注册的是通用状态键。两者都只是注册，改它们不改变颜色。
+7. **模拟输入**：`PostMessage` / `keybd_event` 对自绘 UI 无效，还会抢焦点点到别的窗口。已被用户明确否决，不要再用。
+8. **UI Automation**：自绘 `PW*` 控件无 UIA 树，不可用。
+
+## 7. 关键 RVA 表（仅 5.1.1.0 x64）
+
+| 用途 | RVA |
+| --- | --- |
+| `PWColorSelectionModel` vtable | `0x459D058` |
+| 模型 vtable 首方法（签名校验用） | `0x1BFF650` |
+| 读 RGB（saver → 12 字节） | `0x1BFE280` |
+| saver 字段复制（定位线索） | `0x1BFDF00` |
+| type 4 模型更新入口 | `0x1C005C0` |
+| 提交索引槽并通知 | `0x1C003E0` |
+| 临时 saver 封装 | `0x1C002F0` |
+| type 4 辅助 | `0x1C00600` / `0x1C006E0` |
+| 写 RGB（type 1 包装，提交索引 0） | `0x1C00B40` |
+| 直接调用 setter 的 UI/状态分发路径 | `0x1E57D51` |
+| 命令注册器（仅注册） | `0x19E66C0` |
+| 状态键注册器（仅注册） | `0x20E60B0` |
+| 只读转换检查（输出不可回灌） | `0x7FD7790` |
+
+签名校验（`bridge/src/csp_main_color_bridge.cpp` 的 `IsSupportedBuild`）：模型 vtable 首方法、读函数、写函数三处代码前缀同时匹配才启用。
+
+## 8. 遗留问题 / 下一步
+
+- type 4 的 12 字节载荷语义未解（可能是颜色管理上下文下的 Lab/ICC 通道），不影响当前 RGB 读写。
+- 子色（索引 1）没有对外暴露，但同一套函数可用。
+- 目录插件方案（转发 `TriglavPluginCall`）未验证；验证需要在 `PlugIn\PAINT` 放 DLL，只能由用户执行。
+- 颜色历史（`PWColorHistoryManager`）、最近使用色未探索。
+
+## 9. 工具链坑位
+
+- `cl` 必须加 `/utf-8`，否则中文注释导致 MSVC 解析错误。
+- ctypes 调 `WriteProcessMemory` 必须设 `argtypes/restype`，否则报 998。
+- 快照差分按地址对齐，不能按列表顺序 zip（区域数量会变）。
+- 浮点求和哈希会溢出，改用 uint32 乘常数累加。
+- 注入到管理员权限的 CSP 需要同等级权限。

@@ -1,0 +1,41 @@
+string RVAs ['0x4451070', '0x44510d0']
+
+registration near 0x19336
+  0001930b jmp     0x1419e66c0
+  00019310 mov     r9d, 1
+  00019316 lea     r8, [rip + 0x4437ceb] -> 04451008 b'applicationchangecurrentcolor'
+  0001931d lea     rdx, [rip + 0x4414684] -> 0442d9a8 b'742DEA58-ED6B-4402-BC11-20DFC6D08040'
+  00019324 lea     rcx, [rip + 0x53d5885] -> 053eebb0 b''
+  0001932b jmp     0x1419e66c0
+  00019330 mov     r9d, 1
+  00019336 lea     r8, [rip + 0x4437d33] -> 04451070 b'applicationchangemaincolor'
+  0001933d lea     rdx, [rip + 0x4414664] -> 0442d9a8 b'742DEA58-ED6B-4402-BC11-20DFC6D08040'
+  00019344 lea     rcx, [rip + 0x53d58dd] -> 053eec28 b''
+  0001934b jmp     0x1419e66c0
+  00019350 mov     r9d, 1
+  00019356 lea     r8, [rip + 0x4437cf3] -> 04451050 b'applicationchangenextcolor'
+  0001935d lea     rdx, [rip + 0x4414644] -> 0442d9a8 b'742DEA58-ED6B-4402-BC11-20DFC6D08040'
+  00019364 lea     rcx, [rip + 0x53d5895] -> 053eec00 b''
+  0001936b jmp     0x1419e66c0
+  00019370 mov     r9d, 1
+
+registration near 0x193b6
+  0001938b jmp     0x1419e66c0
+  00019390 mov     r9d, 1
+  00019396 lea     r8, [rip + 0x4437d13] -> 044510b0 b'applicationchangetransparent'
+  0001939d lea     rdx, [rip + 0x4414604] -> 0442d9a8 b'742DEA58-ED6B-4402-BC11-20DFC6D08040'
+  000193a4 lea     rcx, [rip + 0x53d58cd] -> 053eec78 b''
+  000193ab jmp     0x1419e66c0
+  000193b0 mov     r9d, 1
+  000193b6 lea     r8, [rip + 0x4437d13] -> 044510d0 b'applicationchangemaincolorandtransparent'
+  000193bd lea     rdx, [rip + 0x44145e4] -> 0442d9a8 b'742DEA58-ED6B-4402-BC11-20DFC6D08040'
+  000193c4 lea     rcx, [rip + 0x53d58d5] -> 053eeca0 b''
+  000193cb jmp     0x1419e66c0
+  000193d0 mov     r9d, 1
+  000193d6 lea     r8, [rip + 0x4437d23] -> 04451100 b'applicationchangesubcolorandtransparent'
+  000193dd lea     rdx, [rip + 0x44145c4] -> 0442d9a8 b'742DEA58-ED6B-4402-BC11-20DFC6D08040'
+  000193e4 lea     rcx, [rip + 0x53d58dd] -> 053eecc8 b''
+  000193eb jmp     0x1419e66c0
+  000193f0 mov     r9d, 1
+
+shared dispatcher at 0x19e66c0

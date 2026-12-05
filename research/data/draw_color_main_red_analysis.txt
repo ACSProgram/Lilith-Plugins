@@ -1,0 +1,40 @@
+string RVAs ['0x45e3fa0']
+
+registration near 0xcb484
+  000cb454 lea     rdx, [rip + 0x4518b5d] -> 045e3fb8 b'DrawColorMainGreen'
+  000cb45b lea     rcx, [rip + 0x54d9e86] -> 055a52e8 b''
+  000cb462 call    0x1420e60b0
+  000cb467 lea     rcx, [rip + 0x42eaf02] -> 043b6370 b'H\x8d\rq\xef\x1e\x01\xe9\x04\xff\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r1\xef\x1e\x01\xe9\xf4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r\x11\xf0\x1e\x01\xe9\xe4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r\xd1\xef\x1e\x01\xe9\xd4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r\x91\xef\x1e\x01\xe9\xc4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r\xf1\xf7\x1e\x01\xe9\xb4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\rq\xf5\x1e\x01\xe9\xa4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r1\xf5\x1e\x01\xe9'
+  000cb46e add     rsp, 0x28
+  000cb472 jmp     0x1439cca8c
+  000cb477 int3    
+  000cb478 int3    
+  000cb479 int3    
+  000cb47a int3    
+  000cb47b int3    
+  000cb47c int3    
+  000cb47d int3    
+  000cb47e int3    
+  000cb47f int3    
+  000cb480 sub     rsp, 0x28
+  000cb484 lea     rdx, [rip + 0x4518b15] -> 045e3fa0 b'DrawColorMainRed'
+  000cb48b lea     rcx, [rip + 0x54d9e26] -> 055a52b8 b''
+  000cb492 call    0x1420e60b0
+  000cb497 lea     rcx, [rip + 0x42eaee2] -> 043b6380 b'H\x8d\r1\xef\x1e\x01\xe9\xf4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r\x11\xf0\x1e\x01\xe9\xe4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r\xd1\xef\x1e\x01\xe9\xd4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r\x91\xef\x1e\x01\xe9\xc4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r\xf1\xf7\x1e\x01\xe9\xb4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\rq\xf5\x1e\x01\xe9\xa4\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r1\xf5\x1e\x01\xe9\x94\xfe\xd2\xfd\xcc\xcc\xcc\xccH\x8d\r\xc1\xf4\x1e\x01\xe9'
+  000cb49e add     rsp, 0x28
+  000cb4a2 jmp     0x1439cca8c
+  000cb4a7 int3    
+  000cb4a8 int3    
+  000cb4a9 int3    
+  000cb4aa int3    
+  000cb4ab int3    
+  000cb4ac int3    
+  000cb4ad int3    
+  000cb4ae int3    
+  000cb4af int3    
+  000cb4b0 sub     rsp, 0x28
+  000cb4b4 lea     rdx, [rip + 0x4518b55] -> 045e4010 b'DrawColorSubBlue'
+  000cb4bb lea     rcx, [rip + 0x54d9ee6] -> 055a53a8 b''
+  000cb4c2 call    0x1420e60b0
+
+shared dispatcher at 0x19e66c0

@@ -1,0 +1,5 @@
+== csp_bridge loaded tick=16795328
+base=00007ff6dff90000
+RTTI .?AVPWICCColorManagementModule@Planeswalker@@ -> 0000000000000000
+RTTI .?AVPWCurrentColorManager@Planeswalker@@ -> 0000000000000000
+rtti fail
