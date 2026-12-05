@@ -31,6 +31,9 @@
 | `bridge/src/csp_main_color_bridge.cpp` | 注入形态源码 |
 | `bridge/build/compile_bridge.bat` | 编译注入版 |
 | `bridge/client/csp_main_color_client.py` | 外部 Python 客户端 |
+| `bridge/client/csp_event_client.py` | 事件通道客户端：注册热键、订阅事件 |
+| `bridge/plugin/hotkey_parse.h` | 热键字符串解析（纯函数，可离线测试） |
+| `bridge/test/hotkey_parse_test.cpp` | 解析测试；`bridge/build/compile_test.bat` 构建并运行 |
 | `bridge/bench/bench_client.py` | 延迟基准 |
 | `research/tools/inject.py` | 注入器（开发用） |
 
@@ -162,3 +165,51 @@ CSP EX 5.1.1.0 x64，客户端全部走持久连接。
 | 稳定性 | 已验证可用 | 已验证可用 |
 
 交付用插件形态；开发调试用注入形态。
+
+## 10. 事件通道（热键）
+
+请求管道之外另开一条连接，只用来推事件：`\\.\pipe\CSPColorBridgeEvents`。同一个 DLL、同一行一条 JSON，但职责分开——请求管道一问一答，这条只做订阅与推送。
+
+连接后服务端先发：
+
+```json
+{"event":"hello","protocol":1,"armed":false}
+```
+
+客户端注册热键：
+
+```json
+{"op":"bind","id":"ps.open","keys":"S","swallow":false}
+```
+
+回执：
+
+```json
+{"ok":true,"id":"ps.open","keys":"S","swallow":false,"armed":true}
+```
+
+命中时推：
+
+```json
+{"event":"hotkey","id":"ps.open","keys":"S","vk":83,"swallowed":false,"at":123456}
+```
+
+其他请求：`{"op":"unbind","id":"ps.open"}`、`{"op":"clear"}`、`{"op":"list"}`、`{"op":"ping"}`。
+
+规则：
+
+- **只在 CSP 有焦点时触发**。键盘钩子用 `SetWindowsHookEx(WH_KEYBOARD)` 装在 CSP 的 UI 线程上，不是全局热键；CSP 在后台时该线程不收到按键，事件自然不发生。
+- **修饰键精确匹配**。绑定 `S` 时按 `Ctrl+S`、`Shift+S`、`Alt+S` 都不触发；绑定 `Ctrl+S` 时按 `Ctrl+Shift+S` 也不触发。这是基础防误触。
+- 允许单键；自动重复只算一次。
+- 绑定跟随连接：断开即撤销，不留幽灵热键。
+- `swallow:true` 时吞掉该键的 keydown/keyup，CSP 自己收不到；默认不吞。
+- 钩子**懒安装**：没有任何绑定时不装钩子，插件加载后对 CSP 零影响。装上后不卸载，空表时只是每次按键多一次空循环。
+- 上限：64 条绑定、4 个并发事件客户端；事件环形队列 128 条，满了丢弃，绝不阻塞 CSP 输入。
+
+已知边界：
+
+- 不判断文本输入焦点，因此在 CSP 的文本框里打字也会触发单键绑定。焦点级防误触需要另找 CSP 的判据（`PWKeyboardDispatcher` 一类），本轮未做。
+- 只覆盖 CSP 主窗口所在线程；打开外部文件对话框时不触发。
+- 事件通道无鉴权，本机任何进程都能连。
+
+状态：2026-12-05 已编译、`hotkey_parse` 单测通过；**未在 CSP 实机验证**（当时 CSP 正被逆向占用，未注入、未重启）。

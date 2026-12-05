@@ -8,6 +8,11 @@
 //   - 数据竞争加固：所有 CSP 内部颜色调用都编组到 CSP UI 线程执行（子类化主窗口
 //     WndProc + 注册窗口消息 + SendMessageTimeout），管道线程不再直接碰颜色模型。
 //     不使用新的逆向信息，只使用 docs/reverse-engineering.md 已确认的 RVA。
+// 2026-12-05 v7：
+//   - 新增事件通道 \\.\pipe\CSPColorBridgeEvents：外部程序可注册热键，命中时收到 JSON 事件。
+//   - 键盘钩子装在 CSP 的 UI 线程上（WH_KEYBOARD + 线程 id），只在 CSP 活跃时触发；
+//     没有绑定时不装钩子，插件加载后零行为。
+//   - 修饰键精确匹配（绑定 S 不会被 Ctrl+S 触发）；允许单键；默认不吞键。
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -18,6 +23,7 @@
 #include <string.h>
 #include <shlobj.h>
 #include <cwchar>
+#include "hotkey_parse.h"
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "user32.lib")
 
@@ -915,6 +921,524 @@ static void MakeResponse(const char* request, char* response, size_t response_si
     ReleaseCall(call);
 }
 
+// ---------------- 事件通道（热键） ----------------
+//
+// 外部程序连 \\.\pipe\CSPColorBridgeEvents 注册热键；CSP 在前台按下时推一行 JSON。
+// 不注册全局热键：WH_KEYBOARD 钩子装在 CSP 的 UI 线程上，只有该线程收到键盘消息时才会命中。
+// 没有绑定时不装钩子，因此插件加载后对 CSP 行为零影响。
+
+static const wchar_t* EVENT_PIPE_NAME = L"\\\\.\\pipe\\CSPColorBridgeEvents";
+static const int EVENT_CLIENT_SLOTS = 4;
+static const int MAX_HOTKEY_BINDINGS = 64;
+static const int HOTKEY_RING_CAPACITY = 128;
+static const size_t MAX_HOTKEY_ID_LENGTH = 63;
+
+struct HotkeyBinding {
+    bool used;
+    int owner;
+    int owner_generation;
+    char id[64];
+    char keys[80];
+    uint32_t vk;
+    uint32_t mods;
+    bool swallow;
+};
+
+struct HotkeyEventRecord {
+    int owner;
+    int owner_generation;
+    char id[64];
+    char keys[80];
+    uint32_t vk;
+    uint32_t mods;
+    bool swallowed;
+    ULONGLONG tick;
+};
+
+struct EventClient {
+    CRITICAL_SECTION write_lock;
+    HANDLE pipe;
+    int slot;
+    bool active;
+    LONG generation;
+};
+
+static HotkeyBinding g_bindings[MAX_HOTKEY_BINDINGS];
+static SRWLOCK g_binding_lock = SRWLOCK_INIT;
+static volatile LONG g_binding_count;
+static HotkeyEventRecord g_event_ring[HOTKEY_RING_CAPACITY];
+static volatile LONG g_event_head;
+static volatile LONG g_event_tail;
+static HANDLE g_event_signal;
+static EventClient g_event_clients[EVENT_CLIENT_SLOTS];
+static CRITICAL_SECTION g_client_lock;
+static CRITICAL_SECTION g_hook_lock;
+static HHOOK g_keyboard_hook;
+static uint32_t g_swallowed_vk;
+static bool g_event_system_started;
+
+static int BindingCount() {
+    return static_cast<int>(g_binding_count);
+}
+
+static uint32_t CurrentModifiers() {
+    uint32_t mods = 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= HOTKEY_MOD_CTRL;
+    if (GetKeyState(VK_SHIFT) & 0x8000) mods |= HOTKEY_MOD_SHIFT;
+    if (GetKeyState(VK_MENU) & 0x8000) mods |= HOTKEY_MOD_ALT;
+    if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) {
+        mods |= HOTKEY_MOD_WIN;
+    }
+    return mods;
+}
+
+// 钩子只做拷贝和入环，不写文件、不加锁以外的阻塞操作
+static void PushHotkeyEvent(const HotkeyBinding& binding) {
+    LONG head = g_event_head;
+    if (head - g_event_tail >= HOTKEY_RING_CAPACITY) return;  // 满了就丢，绝不阻塞输入
+    HotkeyEventRecord* record = &g_event_ring[head % HOTKEY_RING_CAPACITY];
+    record->owner = binding.owner;
+    record->owner_generation = binding.owner_generation;
+    strncpy_s(record->id, sizeof(record->id), binding.id, _TRUNCATE);
+    strncpy_s(record->keys, sizeof(record->keys), binding.keys, _TRUNCATE);
+    record->vk = binding.vk;
+    record->mods = binding.mods;
+    record->swallowed = binding.swallow;
+    record->tick = GetTickCount64();
+    MemoryBarrier();
+    InterlockedIncrement(&g_event_head);
+    if (g_event_signal) SetEvent(g_event_signal);
+}
+
+static LRESULT CALLBACK KeyboardProc(int code, WPARAM wparam, LPARAM lparam) {
+    if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wparam, lparam);
+
+    uint32_t vk = static_cast<uint32_t>(wparam);
+    bool is_key_up = (lparam & 0x80000000u) != 0;
+    bool was_down = (lparam & 0x40000000u) != 0;
+
+    if (is_key_up) {
+        // 吞掉 keydown 后，对应的 keyup 也一起吞，避免 CSP 看到孤立的抬起事件
+        if (g_swallowed_vk && g_swallowed_vk == vk) {
+            g_swallowed_vk = 0;
+            return 1;
+        }
+        return CallNextHookEx(nullptr, code, wparam, lparam);
+    }
+    if (was_down) return CallNextHookEx(nullptr, code, wparam, lparam);  // 自动重复只算一次
+    if (g_swallowed_vk == vk) g_swallowed_vk = 0;  // 上次 keyup 丢失时复位
+    if (BindingCount() == 0) return CallNextHookEx(nullptr, code, wparam, lparam);
+
+    uint32_t mods = CurrentModifiers();
+    bool swallowed = false;
+    AcquireSRWLockShared(&g_binding_lock);
+    for (int i = 0; i < MAX_HOTKEY_BINDINGS; ++i) {
+        const HotkeyBinding& binding = g_bindings[i];
+        if (!binding.used) continue;
+        if (!HotkeyMatches(ParsedHotkey{binding.vk, binding.mods}, vk, mods)) continue;
+        PushHotkeyEvent(binding);
+        if (binding.swallow) swallowed = true;
+    }
+    ReleaseSRWLockShared(&g_binding_lock);
+
+    if (swallowed) {
+        g_swallowed_vk = vk;
+        return 1;
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+// 懒安装：只有存在绑定、且能找到 CSP 主窗口时才装钩子；装上后不再卸载（空表时钩子几乎零成本）
+static bool EnsureKeyboardHook() {
+    bool armed = false;
+    static DWORD last_failure_log = 0;
+    EnterCriticalSection(&g_hook_lock);
+    if (g_keyboard_hook) {
+        armed = true;
+    } else if (BindingCount() > 0) {
+        HWND main = FindMainWindow();
+        if (main) {
+            DWORD thread_id = GetWindowThreadProcessId(main, nullptr);
+            g_keyboard_hook = SetWindowsHookExW(WH_KEYBOARD, KeyboardProc, g_instance, thread_id);
+            if (g_keyboard_hook) {
+                Log("hotkey hook installed tid=%lu\n", thread_id);
+                armed = true;
+            } else {
+                DWORD now = GetTickCount();
+                if (now - last_failure_log > 60000) {
+                    last_failure_log = now;
+                    Log("hotkey hook install failed error=%lu\n", GetLastError());
+                }
+            }
+        } else {
+            DWORD now = GetTickCount();
+            if (now - last_failure_log > 60000) {
+                last_failure_log = now;
+                Log("hotkey hook pending: main window not found\n");
+            }
+        }
+    }
+    LeaveCriticalSection(&g_hook_lock);
+    return armed;
+}
+
+static bool IsSafeHotkeyId(const char* id) {
+    size_t length = strlen(id);
+    if (length == 0 || length > MAX_HOTKEY_ID_LENGTH) return false;
+    for (size_t i = 0; i < length; ++i) {
+        char c = id[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '-' || c == '.' || c == ':' || c == '@') {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool AddBinding(int owner, const char* id, const char* keys, bool swallow, char* error,
+                       size_t error_size, bool* armed) {
+    *armed = false;
+    if (!IsSafeHotkeyId(id)) {
+        strcpy_s(error, error_size, "invalid id");
+        return false;
+    }
+    if (strlen(keys) >= sizeof(g_bindings[0].keys)) {
+        strcpy_s(error, error_size, "hotkey too long");
+        return false;
+    }
+    ParsedHotkey parsed = {};
+    HotkeyParseResult parsed_result = ParseHotkey(keys, &parsed);
+    if (parsed_result != HOTKEY_PARSE_OK) {
+        strcpy_s(error, error_size, HotkeyParseErrorText(parsed_result));
+        return false;
+    }
+
+    bool stored = false;
+    bool added = false;
+    AcquireSRWLockExclusive(&g_binding_lock);
+    int free_slot = -1;
+    int existing = -1;
+    for (int i = 0; i < MAX_HOTKEY_BINDINGS; ++i) {
+        HotkeyBinding& binding = g_bindings[i];
+        if (!binding.used) {
+            if (free_slot < 0) free_slot = i;
+            continue;
+        }
+        if (binding.owner == owner && strcmp(binding.id, id) == 0) {
+            existing = i;
+            break;
+        }
+    }
+    int target = (existing >= 0) ? existing : free_slot;
+    if (target >= 0) {
+        HotkeyBinding& binding = g_bindings[target];
+        added = !binding.used;
+        binding.used = true;
+        binding.owner = owner;
+        binding.owner_generation = g_event_clients[owner].generation;
+        strncpy_s(binding.id, sizeof(binding.id), id, _TRUNCATE);
+        strncpy_s(binding.keys, sizeof(binding.keys), keys, _TRUNCATE);
+        binding.vk = parsed.vk;
+        binding.mods = parsed.mods;
+        binding.swallow = swallow;
+        stored = true;
+        if (added) InterlockedIncrement(&g_binding_count);
+    }
+    ReleaseSRWLockExclusive(&g_binding_lock);
+
+    if (!stored) {
+        strcpy_s(error, error_size, "too many bindings");
+        return false;
+    }
+    *armed = EnsureKeyboardHook();
+    Log("hotkey bind slot=%d id=%s keys=%s swallow=%d armed=%d\n", owner, id, keys,
+        swallow ? 1 : 0, *armed ? 1 : 0);
+    return true;
+}
+
+static void RemoveBinding(int owner, const char* id) {
+    AcquireSRWLockExclusive(&g_binding_lock);
+    for (int i = 0; i < MAX_HOTKEY_BINDINGS; ++i) {
+        HotkeyBinding& binding = g_bindings[i];
+        if (binding.used && binding.owner == owner && strcmp(binding.id, id) == 0) {
+            binding.used = false;
+            InterlockedDecrement(&g_binding_count);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_binding_lock);
+}
+
+static void RemoveOwnerBindings(int owner) {
+    int removed = 0;
+    AcquireSRWLockExclusive(&g_binding_lock);
+    for (int i = 0; i < MAX_HOTKEY_BINDINGS; ++i) {
+        HotkeyBinding& binding = g_bindings[i];
+        if (binding.used && binding.owner == owner) {
+            binding.used = false;
+            InterlockedDecrement(&g_binding_count);
+            ++removed;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_binding_lock);
+    if (removed) Log("hotkey removed %d binding(s) slot=%d\n", removed, owner);
+}
+
+static int ClaimClientSlot(HANDLE pipe) {
+    int slot = -1;
+    EnterCriticalSection(&g_client_lock);
+    for (int i = 0; i < EVENT_CLIENT_SLOTS; ++i) {
+        if (!g_event_clients[i].active) {
+            g_event_clients[i].active = true;
+            g_event_clients[i].pipe = pipe;
+            InterlockedIncrement(&g_event_clients[i].generation);
+            slot = i;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_client_lock);
+    return slot;
+}
+
+static void ReleaseClientSlot(int slot) {
+    if (slot < 0 || slot >= EVENT_CLIENT_SLOTS) return;
+    EventClient* client = &g_event_clients[slot];
+    EnterCriticalSection(&client->write_lock);
+    HANDLE pipe = client->pipe;
+    client->pipe = nullptr;
+    LeaveCriticalSection(&client->write_lock);
+    if (pipe) CloseHandle(pipe);
+    EnterCriticalSection(&g_client_lock);
+    client->active = false;
+    LeaveCriticalSection(&g_client_lock);
+}
+
+static void ClientSend(int slot, const char* line) {
+    if (slot < 0 || slot >= EVENT_CLIENT_SLOTS) return;
+    EventClient* client = &g_event_clients[slot];
+    EnterCriticalSection(&client->write_lock);
+    if (client->pipe && line && *line) {
+        DWORD written = 0;
+        WriteFile(client->pipe, line, static_cast<DWORD>(strlen(line)), &written, nullptr);
+    }
+    LeaveCriticalSection(&client->write_lock);
+}
+
+// 事件版：槽位可能已被新连接复用，代次不一致就丢弃，避免把事件投给下一个客户端
+static void ClientSendEvent(int slot, int generation, const char* line) {
+    if (slot < 0 || slot >= EVENT_CLIENT_SLOTS) return;
+    EventClient* client = &g_event_clients[slot];
+    EnterCriticalSection(&client->write_lock);
+    if (client->pipe && client->generation == generation && line && *line) {
+        DWORD written = 0;
+        WriteFile(client->pipe, line, static_cast<DWORD>(strlen(line)), &written, nullptr);
+    }
+    LeaveCriticalSection(&client->write_lock);
+}
+
+static bool JsonBoolTrue(const char* json, const char* key) {
+    const char* cursor = strstr(json, key);
+    if (!cursor) return false;
+    cursor += strlen(key);
+    while (*cursor == ' ' || *cursor == '\t') ++cursor;
+    if (*cursor != ':') return false;
+    ++cursor;
+    while (*cursor == ' ' || *cursor == '\t') ++cursor;
+    return strncmp(cursor, "true", 4) == 0;
+}
+
+static void BuildBindingList(int owner, char* response, size_t response_size) {
+    size_t used = static_cast<size_t>(
+        sprintf_s(response, response_size, "{\"ok\":true,\"bindings\":["));
+    bool first = true;
+    AcquireSRWLockShared(&g_binding_lock);
+    for (int i = 0; i < MAX_HOTKEY_BINDINGS; ++i) {
+        const HotkeyBinding& binding = g_bindings[i];
+        if (!binding.used || binding.owner != owner) continue;
+        used += static_cast<size_t>(sprintf_s(response + used, response_size - used,
+            "%s{\"id\":\"%s\",\"keys\":\"%s\",\"swallow\":%s}", first ? "" : ",",
+            binding.id, binding.keys, binding.swallow ? "true" : "false"));
+        first = false;
+    }
+    ReleaseSRWLockShared(&g_binding_lock);
+    sprintf_s(response + used, response_size - used, "]}\n");
+}
+
+static void HandleEventRequest(int slot, const char* request, char* response,
+                               size_t response_size) {
+    char op[32] = {};
+    if (!JsonString(request, "\"op\"", op, sizeof(op))) {
+        strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+        return;
+    }
+    if (strcmp(op, "ping") == 0) {
+        strcpy_s(response, response_size, "{\"ok\":true}\n");
+        return;
+    }
+    if (strcmp(op, "bind") == 0) {
+        char id[64] = {};
+        char keys[80] = {};
+        if (!JsonString(request, "\"id\"", id, sizeof(id)) ||
+            !JsonString(request, "\"keys\"", keys, sizeof(keys))) {
+            strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+            return;
+        }
+        char error[64] = {};
+        bool armed = false;
+        bool swallow = JsonBoolTrue(request, "\"swallow\"");
+        if (!AddBinding(slot, id, keys, swallow, error, sizeof(error), &armed)) {
+            sprintf_s(response, response_size, "{\"ok\":false,\"error\":\"%s\"}\n", error);
+            return;
+        }
+        sprintf_s(response, response_size,
+                  "{\"ok\":true,\"id\":\"%s\",\"keys\":\"%s\",\"swallow\":%s,\"armed\":%s}\n",
+                  id, keys, swallow ? "true" : "false", armed ? "true" : "false");
+        return;
+    }
+    if (strcmp(op, "unbind") == 0) {
+        char id[64] = {};
+        if (!JsonString(request, "\"id\"", id, sizeof(id))) {
+            strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+            return;
+        }
+        RemoveBinding(slot, id);
+        strcpy_s(response, response_size, "{\"ok\":true}\n");
+        return;
+    }
+    if (strcmp(op, "clear") == 0) {
+        RemoveOwnerBindings(slot);
+        strcpy_s(response, response_size, "{\"ok\":true}\n");
+        return;
+    }
+    if (strcmp(op, "list") == 0) {
+        BuildBindingList(slot, response, response_size);
+        return;
+    }
+    strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+}
+
+static DWORD WINAPI EventClientThread(LPVOID parameter) {
+    int slot = static_cast<int>(reinterpret_cast<intptr_t>(parameter));
+    EventClient* client = &g_event_clients[slot];
+    HANDLE pipe = client->pipe;
+
+    char hello[128] = {};
+    sprintf_s(hello, sizeof(hello),
+              "{\"event\":\"hello\",\"protocol\":1,\"armed\":%s}\n",
+              g_keyboard_hook ? "true" : "false");
+    ClientSend(slot, hello);
+    Log("event client connected slot=%d\n", slot);
+
+    char request[1024] = {};
+    size_t used = 0;
+    char byte = 0;
+    DWORD read = 0;
+    while (ReadFile(pipe, &byte, 1, &read, nullptr) && read == 1) {
+        if (byte == '\n') {
+            request[used] = 0;
+            char response[8192] = {};
+            HandleEventRequest(slot, request, response, sizeof(response));
+            ClientSend(slot, response);
+            used = 0;
+            memset(request, 0, sizeof(request));
+        } else if (used + 1 < sizeof(request)) {
+            request[used++] = byte;
+        }
+    }
+    Log("event client disconnected slot=%d\n", slot);
+    RemoveOwnerBindings(slot);
+    ReleaseClientSlot(slot);
+    return 0;
+}
+
+static DWORD WINAPI EventServerThread(LPVOID) {
+    for (;;) {
+        HANDLE pipe = CreateNamedPipeW(EVENT_PIPE_NAME, PIPE_ACCESS_DUPLEX,
+                                       PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                       EVENT_CLIENT_SLOTS, 4096, 4096, 0, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            Sleep(1000);
+            continue;
+        }
+        BOOL connected = ConnectNamedPipe(pipe, nullptr);
+        if (!connected && GetLastError() != ERROR_PIPE_CONNECTED) {
+            CloseHandle(pipe);
+            continue;
+        }
+        int slot = ClaimClientSlot(pipe);
+        if (slot < 0) {
+            Log("event client rejected: all slots busy\n");
+            CloseHandle(pipe);
+            continue;
+        }
+        HANDLE worker = CreateThread(nullptr, 0, EventClientThread,
+                                     reinterpret_cast<LPVOID>(static_cast<intptr_t>(slot)),
+                                     0, nullptr);
+        if (worker) {
+            CloseHandle(worker);
+        } else {
+            RemoveOwnerBindings(slot);
+            ReleaseClientSlot(slot);
+        }
+    }
+}
+
+static void FormatHotkeyEvent(const HotkeyEventRecord& record, char* buffer, size_t size) {
+    sprintf_s(buffer, size,
+              "{\"event\":\"hotkey\",\"id\":\"%s\",\"keys\":\"%s\",\"vk\":%u,\"swallowed\":%s,"
+              "\"at\":%llu}\n",
+              record.id, record.keys, record.vk, record.swallowed ? "true" : "false",
+              static_cast<unsigned long long>(record.tick));
+}
+
+static DWORD WINAPI EventBroadcastThread(LPVOID) {
+    for (;;) {
+        WaitForSingleObject(g_event_signal, 2000);
+        ResetEvent(g_event_signal);
+
+        LONG tail = g_event_tail;
+        LONG head = g_event_head;
+        while (tail < head) {
+            const HotkeyEventRecord& record = g_event_ring[tail % HOTKEY_RING_CAPACITY];
+            char line[256] = {};
+            FormatHotkeyEvent(record, line, sizeof(line));
+            ClientSendEvent(record.owner, record.owner_generation, line);
+            ++tail;
+        }
+        InterlockedExchange(&g_event_tail, tail);
+
+        // 绑定先到、主窗口后到（CSP 启动早期）时补装钩子
+        if (!g_keyboard_hook && BindingCount() > 0) EnsureKeyboardHook();
+    }
+}
+
+static void StartEventSystem() {
+    if (g_event_system_started) return;
+    g_event_system_started = true;
+
+    g_event_signal = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    InitializeCriticalSection(&g_client_lock);
+    InitializeCriticalSection(&g_hook_lock);
+    for (int i = 0; i < EVENT_CLIENT_SLOTS; ++i) {
+        InitializeCriticalSection(&g_event_clients[i].write_lock);
+        g_event_clients[i].slot = i;
+        g_event_clients[i].active = false;
+        g_event_clients[i].pipe = nullptr;
+        g_event_clients[i].generation = 0;
+    }
+    if (!g_event_signal) {
+        Log("event signal create failed\n");
+        return;
+    }
+
+    HANDLE server = CreateThread(nullptr, 0, EventServerThread, nullptr, 0, nullptr);
+    if (server) CloseHandle(server);
+    HANDLE broadcast = CreateThread(nullptr, 0, EventBroadcastThread, nullptr, 0, nullptr);
+    if (broadcast) CloseHandle(broadcast);
+    Log("event channel listening on %ls\n", EVENT_PIPE_NAME);
+}
+
 static DWORD WINAPI PipeServer(LPVOID) {
     for (;;) {
         HANDLE pipe = CreateNamedPipeW(PIPE_NAME, PIPE_ACCESS_DUPLEX,
@@ -963,6 +1487,7 @@ static DWORD WINAPI StartServers(LPVOID) {
     GetModuleFileNameW(g_instance, module_path, MAX_PATH);
     Log("plugin loaded module=%ls pid=%lu base=%p build-check=%u\n", module_path,
         GetCurrentProcessId(), reinterpret_cast<void*>(g_base), g_supported_build ? 1u : 0u);
+    StartEventSystem();
     for (int i = 0; i < PIPE_SERVER_THREADS; ++i) {
         HANDLE worker = CreateThread(nullptr, 0, PipeServer, nullptr, 0, nullptr);
         if (worker) CloseHandle(worker);

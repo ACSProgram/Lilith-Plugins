@@ -10,6 +10,7 @@ bridge/build/**/*.exp
 bridge/build/**/*.lib
 bridge/build/**/*.res
 bridge/build/**/*.log
+bridge/build/**/*.exe
 
 # 运行/调试产物
 *.pdb

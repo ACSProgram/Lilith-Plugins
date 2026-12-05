@@ -34,7 +34,10 @@ python bridge\client\csp_main_color_client.py status
 python bridge\client\csp_main_color_client.py history --limit 20
 python bridge\client\csp_main_color_client.py set 120 80 200
 python bridge\client\csp_main_color_client.py set-sub 30 30 30
+python bridge\client\csp_event_client.py --keys S
 ```
+
+最后一条是事件通道：独立管道 `\\.\pipe\CSPColorBridgeEvents`，注册热键后按一下自测（只在 CSP 前台生效）。
 
 插件会按“成功初始化”返回（不注册任何滤镜），CSP 启动时不再弹插件提示框（2026-12-05 验证）。
 
@@ -52,6 +55,7 @@ python bridge\bench\bench_client.py
 - 插件 DLL 想过校验，必须带版本资源（5.1.2.0 / CELSYS）。`TriglavPluginCall` 对 `0x101` 按成功初始化返回（写不透明实例、不注册滤镜），CSP 才不会弹提示框。
 - 全内存 RGB/Lab/XYZ 搜索、ICC PCS 缓存、已列出的 vtable 槽 hook 均已排除，不要重复。详见 `docs/reverse-engineering.md` 第 5、6 节。
 - 版本锁定 5.1.1.0：升级后桥接会校验失败并拒绝调用，不会乱写。
+- 热键走独立事件通道（`docs/bridge.md` §10）：装在 CSP UI 线程上的线程钩子，不是全局热键；修饰键精确匹配，没有绑定时不装钩子。事件通道已编译、解析单测通过，尚未实机验证。
 
 ## 维护
 
