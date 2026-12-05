@@ -10,16 +10,21 @@
 ```
 外部进程 ── 命名管道 \\.\pipe\CSPMainColorBridgeV4（JSON Lines）──▶ CSP 进程内的 DLL
                                                                     │
-                                                                    ├─ 管道线程：解析请求、定位模型/历史，校验候选
+                                                                    ├─ 管道线程：解析请求、定位模型/历史，校验候选、登记调用
+                                                                    │  PostThreadMessage / PostMessage(WM_NULL) 唤醒 UI 线程
                                                                     │
-                                                                    └─ SendMessageTimeout ──▶ CSP UI 线程（子类化主窗口 WndProc）
+                                                                    └─ WH_GETMESSAGE 钩子（装在该 UI 线程上）
                                                                           ├─ RVA 0x1BFE280  读 saver → RGB（索引 0/1）
                                                                           └─ RVA 0x1C00B40  提交（type 1，第二参数 = 索引）
 ```
 
-不使用官方 SDK，不修改 CSP 安装目录里的任何既有文件。DLL 加载后起 6 个管道线程，每个线程持有一个管道实例，空闲时全部阻塞在 `ConnectNamedPipe`/`ReadFile`，CPU 占用为 0；即最多 6 个并发连接。
+不使用官方 SDK，不修改 CSP 安装目录里的任何既有文件，也不改主窗口的窗口过程、样式和属性。DLL 加载后起 6 个管道线程，每个线程持有一个管道实例，空闲时全部阻塞在 `ConnectNamedPipe`/`ReadFile`，CPU 占用为 0；即最多 6 个并发连接。
 
-所有 CSP 内部颜色函数（读、写、历史解码）都编组到 CSP UI 线程执行：管道线程只做内存扫描和候选校验，然后通过 `RegisterWindowMessageW` + `SendMessageTimeout`（500 ms，`SMTO_ABORTIFHUNG`）把调用交给 UI 线程。这样内部状态只被一个线程碰，跨线程的撕裂、通知回调线程错位和模型生命周期竞争都不再存在。
+另有一条只做订阅与推送的管道 `\\.\pipe\CSPColorBridgeEvents`（热键事件，见第 10 节）：它不参与请求应答，重叠写 + 每客户端队列，一个不读的客户端不会影响其他客户端。
+
+所有 CSP 内部颜色函数（读、写、历史解码）都编组到 CSP UI 线程执行：管道线程只做内存扫描和候选校验，把调用块登记进指针表，然后 Post 一条 `WM_NULL` 唤醒 UI 线程；装在 CSP 该线程上的 `WH_GETMESSAGE` 钩子在它的 `GetMessage`/`PeekMessage` 里取出登记项、执行、`SetEvent`。这样内部状态只被一个线程碰，跨线程的撕裂、通知回调线程错位和模型生命周期竞争都不再存在。
+
+**这里不子类化主窗口**（旧版用 `SetWindowLongPtrW(GWLP_WNDPROC)` + 注册消息，会与 CSP 自身的 comctl32 子类链互相调用，导致 0xC00000FD 栈溢出崩溃，见第 11 节）。主窗口只用来定位“哪个线程是 UI 线程”和给编辑门控取线程号，全程只读。
 
 ## 2. 文件
 
@@ -32,6 +37,7 @@
 | `bridge/build/compile_bridge.bat` | 编译注入版 |
 | `bridge/client/csp_main_color_client.py` | 外部 Python 客户端 |
 | `bridge/client/csp_event_client.py` | 事件通道客户端：注册热键、订阅事件 |
+| `bridge/build/run_hotkey_test.bat` | 热键手工测试的循环启动脚本（客户端断开后自动重连） |
 | `bridge/plugin/hotkey_parse.h` | 热键字符串解析（纯函数，可离线测试） |
 | `bridge/test/hotkey_parse_test.cpp` | 解析测试；`bridge/build/compile_test.bat` 构建并运行 |
 | `bridge/bench/bench_client.py` | 延迟基准 |
@@ -55,8 +61,9 @@
 | 模型还没初始化 | `{"ok":false,"error":"color model not ready"}` |
 | 副色槽不可用 | `{"ok":false,"error":"sub color unavailable"}` |
 | 历史不可用 | `{"ok":false,"error":"color history unavailable"}` |
-| UI 线程找不到/失效 | `{"ok":false,"error":"ui thread unavailable"}` |
-| UI 线程 500 ms 内没接 | `{"ok":false,"error":"ui thread busy"}`（UI 忙时重试） |
+| UI 线程找不到/失效 | `{"ok":false,"error":"ui thread unavailable"}`（钩子装不上，或主窗口已不属于原线程） |
+| UI 线程 500 ms 内没接 | `{"ok":false,"error":"ui thread busy"}`（UI 忙时重试；超时的那次调用可能仍会在 UI 线程上执行完，只是结果被丢弃，`set` 需要自行以读回为准） |
+| 并发调用超过 64 条 | `{"ok":false,"error":"too many pending calls"}`（等前一批完成再发） |
 
 ## 4. 构建与安装
 
@@ -82,7 +89,8 @@ python research\tools\inject.py bridge\build\csp_main_color_bridge.dll
 - **过校验**：`PlugIn\PAINT` 下的 DLL 在 CSP 启动时全部加载。校验只看版本资源（5.1.2.0 / CELSYS）；没有版本资源会被拒绝。
 - **按成功初始化**：`TriglavPluginCall(int* status, void** instance, uint32_t command, void* host)` 的 `0x101`（创建实例）写 `*instance` 为一块 0x40 字节不透明实例、`*status = 0`，不注册任何滤镜；`0x102` 释放；其余命令（含 `0x201` 滤镜注册）按成功返回、不做任何事。滤镜列表不会多出项目。
 - **启动提示框（已解决）**：正版插件在 `0x101` 里先向宿主查询接口版本，版本不满足就写 `*status = -1`；CSP 对 `-1` 统一走“插件不适用于当前 PAINT”分支，弹“只有 PAINT 的最新版才能使用下列文件名的插件”。我们之前为跳过注册一直返回 `-1`，所以每次启动必弹；改成成功初始化后提示消失（2026-12-05 实机验证）。插件目录里放空文件 `CSPColorBridge.refuse_init` 可退回 `-1` 的旧行为。
-- **防止卸载**：`GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN)` 把自身钉在进程里，避免宿主释放插件时管道线程代码被卸载。
+- **不碰主窗口过程**：只读地读主窗口所属线程号，不改 `GWLP_WNDPROC`、不改窗口样式/属性、不给窗口挂自己的消息号。CSP 的窗口过程链由它自己和 comctl32 管理，插件不参与。
+- **防止卸载**：`GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN)` 把自身钉在进程里，避免宿主释放插件时管道线程和钩子代码被卸载。
 - **日志**：`%LOCALAPPDATA%\CSPColorBridge\csp_color_plugin.log`，不在安装目录写任何东西。
 
 ## 6. 安全校验与容错
@@ -92,8 +100,10 @@ python research\tools\inject.py bridge\build\csp_main_color_bridge.dll
 - 候选校验：模型 vtable 正确 + 索引 ≤ 1 + saver 数组首 8 字节是模块内 vtable。最后一条用来排除栈上的临时数据（实测出现过误报，加这条后消失）。
 - 找到的模型失效时立即重扫，不等 3 秒节流；扫描无果才节流 3 秒，避免反复扫内存。
 - 读、写、历史解码全部在 CSP UI 线程执行，内部状态只被一个线程碰；模型/历史的定位与候选校验在工作线程做。
-- 每次调用先登记到指针表，窗口过程只处理登记过的指针；外部进程即使知道注册消息号，发来的伪造消息也会被丢弃，不会解引用野指针。
-- 调用块用引用计数（调用方 + 窗口消息）管理：超时但消息仍在队列时由窗口过程释放，其余失败路径由调用方释放，成功后两方各释放一次。
+- **编组入口是线程钩子，不是窗口消息**：`SetWindowsHookExW(WH_GETMESSAGE, …, 该 UI 线程 id)`，回调在该线程 `GetMessage`/`PeekMessage` 取到消息时执行，不经过任何窗口过程。唤醒只用 `WM_NULL`（线程消息 + 主窗口消息各一条），无参数，外部进程无法用它伪造调用。
+- 钩子回调里只有“原子读闸门计数 → 扫登记表 → 执行”三步，没活儿时开销是一条原子读；执行时会挡掉嵌套回调，由最外层把剩余调用跑完。
+- 每次调用先登记到指针表（上限 64），钩子只处理表里 `PENDING` 的项；引用计数在 `g_call_lock` 内递减，减到 0 时同时摘表再释放，所以“超时但仍在 UI 线程执行”的调用不会被提前释放。
+- 主窗口只用于定位 UI 线程号（编辑门控同源），枚举选到哪个顶层窗口都不影响正确性，只要它属于该线程。
 - 内部函数调用包在 SEH 里，异常只让本次请求失败。
 
 ## 7. 实测（2026-12-05）
@@ -168,12 +178,12 @@ CSP EX 5.1.1.0 x64，客户端全部走持久连接。
 
 ## 10. 事件通道（热键）
 
-请求管道之外另开一条连接，只用来推事件：`\\.\pipe\CSPColorBridgeEvents`。同一个 DLL、同一行一条 JSON，但职责分开——请求管道一问一答，这条只做订阅与推送。
+请求管道之外另开一条连接：`\\.\pipe\CSPColorBridgeEvents`。事件走**服务端推送**：重叠（异步）写 + 每客户端独立队列，写永远不会卡住插件线程；客户端只是按行读，不需要任何握手。
 
-连接后服务端先发：
+连接后服务端先发一行 hello。`armed` 表示键盘钩子已安装，`edit_gate` 表示文本编辑门控已安装：
 
 ```json
-{"event":"hello","protocol":1,"armed":false}
+{"event":"hello","protocol":1,"armed":false,"edit_gate":false}
 ```
 
 客户端注册热键：
@@ -188,28 +198,66 @@ CSP EX 5.1.1.0 x64，客户端全部走持久连接。
 {"ok":true,"id":"ps.open","keys":"S","swallow":false,"armed":true}
 ```
 
-命中时推：
+之后命中才推事件；没有命中时这条管道上不会有任何数据（应答只回请求）：
 
 ```json
 {"event":"hotkey","id":"ps.open","keys":"S","vk":83,"swallowed":false,"at":123456}
 ```
 
+`at` 取 `GetTickCount64()`，单位毫秒、基准是系统启动时刻，不是 Unix 时间，只适合算间隔。
+
 其他请求：`{"op":"unbind","id":"ps.open"}`、`{"op":"clear"}`、`{"op":"list"}`、`{"op":"ping"}`。
+
+- `bind` 的 `id` 是**连接内**的名字：同一连接重复 bind 同一个 `id` 视为覆盖（换键位）；不同连接互不影响，绑定按 (连接槽, id) 区分。
+- `id` 允许 `A-Za-z0-9_-.:@`，长度 1–63；键位串上限 79 字节。
+- `list` 只返回本连接的绑定。
+- `unbind` / `clear` 对不存在的 id 也返回 `ok:true`，可重复调用。
+- 请求解析是最小扫描器：按字段名取第一个匹配、不支持转义。字段值由上面的字符集约束，够用但不要指望它兼容任意 JSON 写法。
 
 规则：
 
-- **只在 CSP 有焦点时触发**。键盘钩子用 `SetWindowsHookEx(WH_KEYBOARD)` 装在 CSP 的 UI 线程上，不是全局热键；CSP 在后台时该线程不收到按键，事件自然不发生。
+- **只在 CSP 有焦点时触发**。用 `SetWindowsHookEx(WH_KEYBOARD_LL)` 装在插件自己的消息循环线程上，回调里判断前台窗口的进程号是否为本进程；别的程序前台时完全不处理，因此不是全局热键。
 - **修饰键精确匹配**。绑定 `S` 时按 `Ctrl+S`、`Shift+S`、`Alt+S` 都不触发；绑定 `Ctrl+S` 时按 `Ctrl+Shift+S` 也不触发。这是基础防误触。
 - 允许单键；自动重复只算一次。
 - 绑定跟随连接：断开即撤销，不留幽灵热键。
 - `swallow:true` 时吞掉该键的 keydown/keyup，CSP 自己收不到；默认不吞。
 - 钩子**懒安装**：没有任何绑定时不装钩子，插件加载后对 CSP 零影响。装上后不卸载，空表时只是每次按键多一次空循环。
-- 上限：64 条绑定、4 个并发事件客户端；事件环形队列 128 条，满了丢弃，绝不阻塞 CSP 输入。
+- 上限：64 条绑定、4 个并发事件客户端；每客户端事件队列 32 条、每条 4096 字节，满了丢最旧，绝不阻塞 CSP 输入。
+- 写入是重叠 I/O：客户端不读时写请求只是挂起，不占线程；超过 3 秒仍未完成则断开该客户端，其他客户端不受影响。
+- 钩子回调里**不做任何文件 I/O**：`WH_KEYBOARD_LL` 是系统级钩子，回调超过 `LowLevelHooksTimeout`（默认 300 ms）会被系统静默卸载，所以回调只做匹配、格式化和入队。被编辑态抑制的诊断日志只在 verbose 模式下写。
 
 已知边界：
 
-- 不判断文本输入焦点，因此在 CSP 的文本框里打字也会触发单键绑定。焦点级防误触需要另找 CSP 的判据（`PWKeyboardDispatcher` 一类），本轮未做。
-- 只覆盖 CSP 主窗口所在线程；打开外部文件对话框时不触发。
+- 文本编辑态有门控：`PWEditBox` / `PWTextLayerEdit` 的 ctor/dtor 上挂硬件执行断点维护实例计数，计数 >0 时单键绑定既不触发也不吞键；退出编辑后计数回落，恢复触发。
+- 门控只在 CSP 主 UI 线程生效（两个类的 ctor/dtor 都在该线程执行）；门控装失败时 `hello.edit_gate` 为 `false`，此时单键绑定在文本框里也会触发。
+- 计数只靠 dtor 递减。若某次析构没被命中（异常路径），计数会停在 >0，单键热键从此一直被抑制，只能重启 CSP 恢复；日志里每 2 秒会出现一行 `hotkey suppressed while text editing`（需 verbose）。
 - 事件通道无鉴权，本机任何进程都能连。
+- 早期版本用同步阻塞写推送，一个停止读取的客户端会拖死整个投递线程；现已改为重叠写 + 每客户端队列，这个坑不要再回退。
 
-状态：2026-12-05 已编译、`hotkey_parse` 单测通过；**未在 CSP 实机验证**（当时 CSP 正被逆向占用，未注入、未重启）。
+状态：2026-12-05 已实机验证——事件投递、`Ctrl+S` 不误触、多客户端隔离（含不读客户端被杀后另一客户端继续收事件）、编辑态门控与退出后释放均正常。`hotkey_parse` 单测通过，客户端读写路径用本地模拟管道跑通。未覆盖：3 秒超时断开分支（需要写满 64KB 管道才能触发）。
+
+## 11. 事故记录：子类化主窗口导致 CSP 栈溢出（2026-12-06）
+
+**症状**：插件在实际使用中把 CSP 崩掉。Windows 事件日志里 2026-12-05 22:08 至 2026-12-06 00:09 共 11 次 `CLIPStudioPaint.exe 5.1.1.0` 崩溃，异常码 10 次 `0xC00000FD`（栈溢出）、1 次 `0xC000041D`（用户态回调里抛出致命异常，是同一个溢出的另一种上报），出错模块在 `USER32.dll`、`ntdll.dll`、`COMCTL32.dll` 之间跳，偏移各不相同——那是“栈耗尽时正好执行到哪”的差别，不是三个 bug。
+
+**证据**（`%LOCALAPPDATA%\CrashDumps` 的 10 个 dump + `research/tools/analyze_crash_dump.py`）：
+
+- 触发线程都是 CSP 的 UI 线程（也就是编组目标线程），`RSP` 距栈顶只剩几十字节，栈 1 MB 全部用满。
+- 栈上是严格周期性的 3 帧循环，周期 `0x1A0` 字节，重复约 2400 层：
+
+  ```
+  CSPColorBridge MainWndProcThunk（旧版的 WndProc 过程）
+    → user32 CallWindowProcW
+      → comctl32 _SubclassWndProc        (comctl32+0x2CC00)
+        → comctl32 _DoDefSubclassProc    (comctl32+0x2CED8)
+          → 间接调用到的“下一跳过程”就是 CSPColorBridge 的 thunk 本身
+  ```
+
+- dump 里 `g_main_orig_proc` 的值是 `comctl32.dll+0x2CC00`（`_SubclassWndProc`，comctl32 的导出 `DefSubclassProc` 在 `0x2CD80`，它就在前面的内部派发器）。说明动手时 CSP 主窗口的 `GWLP_WNDPROC` 已由 comctl32 子类化链接管。
+- 各构建的 thunk 入口/返回地址不同（`0x34E0`/`0x3520`/`0x3570`/`0x35B0`/`0x3660` 等），但循环结构完全一致，说明从“UI 线程编组”上线起就存在，不是某次改动引入的偶发问题。
+
+**机制**：用 `SetWindowLongPtrW(GWLP_WNDPROC)` 把主窗口过程换成插件 thunk 后，comctl32 的子类链把“当时的 `GWLP_WNDPROC`”记成了链的终点，于是 `_SubclassWndProc → 链上各项 → 插件 thunk → CallWindowProc(_SubclassWndProc) → …` 自我递归，任何一条消息都会爆栈。插件先加载时能正常 `get`/`set`（日志里此前的会话都正常），一旦 CSP 运行期在同一个窗口上再挂一次子类就必然崩，所以表现为“用着用着崩、重启后还会再崩”。comctl32 的子类链本来就不允许被裸 `SetWindowLongPtr` 加塞。
+
+**修复（v8）**：编组入口改为装在该 UI 线程上的 `WH_GETMESSAGE` 钩子，由 `GetMessage`/`PeekMessage` 触发执行；主窗口只用来定位线程号，不改它的任何状态。调用块改为自带事件对象 + 锁内引用计数，超时后仍在执行的调用由钩子一侧收尾。协议、错误码、客户端都不变。
+
+**复查方法**：新 dump 用 `python research/tools/analyze_crash_dump.py <dump>` 看异常码和栈上的周期性帧；正常的话栈上不会再出现插件过程 + `comctl32! _SubclassWndProc` 的循环。**待验证**（需要用户重启 CSP 加载新 DLL）：`ping`/`get`/`set` 往返、事件通道、长时间使用后事件日志无新的 `0xC00000FD`。

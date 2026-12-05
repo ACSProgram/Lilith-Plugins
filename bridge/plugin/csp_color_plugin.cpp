@@ -5,14 +5,22 @@
 //
 // 2026-12-05 v6：
 //   - 增加副色读写（saver 索引 1）、颜色历史读取（PWColorHistoryManager）。
-//   - 数据竞争加固：所有 CSP 内部颜色调用都编组到 CSP UI 线程执行（子类化主窗口
-//     WndProc + 注册窗口消息 + SendMessageTimeout），管道线程不再直接碰颜色模型。
-//     不使用新的逆向信息，只使用 docs/reverse-engineering.md 已确认的 RVA。
+//   - 数据竞争加固：所有 CSP 内部颜色调用都编组到 CSP UI 线程执行。不使用新的逆向信息，
+//     只使用 docs/reverse-engineering.md 已确认的 RVA。
 // 2026-12-05 v7：
 //   - 新增事件通道 \\.\pipe\CSPColorBridgeEvents：外部程序可注册热键，命中时收到 JSON 事件。
-//   - 键盘钩子装在 CSP 的 UI 线程上（WH_KEYBOARD + 线程 id），只在 CSP 活跃时触发；
-//     没有绑定时不装钩子，插件加载后零行为。
+//   - 键盘钩子用 WH_KEYBOARD_LL 装在本进程的消息循环线程上，回调里判断前台窗口是否属于本进程，
+//     效果等价于"CSP 内热键"；没有绑定时不装钩子，插件加载后零行为。
 //   - 修饰键精确匹配（绑定 S 不会被 Ctrl+S 触发）；允许单键；默认不吞键。
+//   - 事件推送走重叠（异步）写 + 每客户端队列，一个不读的客户端不会拖住插件线程。
+//   - 文本编辑态门控：PWEditBox / PWTextLayerEdit 的 ctor/dtor 上挂硬件执行断点维护实例计数。
+// 2026-12-06 v8：
+//   - UI 线程编组换掉旧的“子类化主窗口 WndProc + 注册消息 + SendMessageTimeout”。旧做法在
+//     CSP 的窗口过程已被 comctl32 子类化链接管时会把插件过程变成链的终点，自我递归到栈溢出
+//     （0xC00000FD，10 个 dump 确认）。现在改用装在该 UI 线程上的 WH_GETMESSAGE 钩子，
+//     由 GetMessage/PeekMessage 触发执行；主窗口只用来定位线程，不改它的任何状态。
+//   - 每个调用自带事件对象，PostThreadMessage/PostMessage(WM_NULL) 唤醒 UI 线程；
+//     引用计数在锁内递减，超时后仍在执行的对象由钩子引用收尾，不会悬空。
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -31,13 +39,20 @@ static const wchar_t* PIPE_NAME = L"\\\\.\\pipe\\CSPMainColorBridgeV4";
 static const int PIPE_SERVER_THREADS = 6;
 static const int MAX_LIVE_CALLS = 64;
 
-// 仅对 5.1.1.0 x64 验证过的模块内偏移
+// 仅对 5.1.1.0 x64 验证过的模块内偏移，与 docs/reverse-engineering.md 第 7 节 RVA 表一一对应
 static const uintptr_t MODEL_VTABLE_RVA = 0x459D058;
+static const uintptr_t MODEL_FIRST_METHOD_RVA = 0x1BFF650;  // 模型 vtable 首方法，签名校验用
 static const uintptr_t READ_RGB_RVA = 0x1BFE280;
 static const uintptr_t SET_RGB_RVA = 0x1C00B40;
 static const uintptr_t HISTORY_MANAGER_VTABLE_RVA = 0x45A2098;
 static const uintptr_t HISTORY_CONTAINER_VTABLE_RVA = 0x45A66E8;
 static const uintptr_t COLOR_SET_ITEM_VTABLE_RVA = 0x45A6738;
+
+// 文本编辑态门控用的两类编辑控件生命周期入口（reverse-engineering.md 第 15、16 条）
+static const uintptr_t EDIT_BOX_CTOR_RVA = 0x1A4B4C0;           // PWEditBox 构造函数
+static const uintptr_t EDIT_BOX_DTOR_RVA = 0x1A4B840;           // PWEditBox 删除析构
+static const uintptr_t TEXT_LAYER_EDIT_CTOR_RVA = 0x24A99C0;    // PWTextLayerEdit 构造函数
+static const uintptr_t TEXT_LAYER_EDIT_DTOR_RVA = 0x24AB0E0;    // PWTextLayerEdit 删除析构
 
 static const uintptr_t SAVER_STRIDE = 0x60;
 static const uint32_t MAX_HISTORY = 1000;
@@ -87,7 +102,8 @@ struct BridgeCall {
     uint8_t rgb[3];
     uint8_t sub_rgb[3];
     uint8_t colors[MAX_HISTORY * 3];
-    volatile LONG refs;
+    HANDLE done;            // UI 线程执行完置位（manual reset，晚到也不会丢）
+    volatile LONG refs;     // 调用方 1 个 + 钩子取走时临时加的引用
     volatile LONG state;
 };
 
@@ -108,14 +124,18 @@ static CRITICAL_SECTION g_call_lock;
 static DWORD g_last_scan_tick;
 static DWORD g_last_history_scan_tick;
 
-// 活着的调用登记表：窗口过程只认这里登记过的指针，外部进程往主窗口发同号
-// 注册消息时不会解引用野指针。
+// 活着的调用登记表：UI 线程的钩子只认这里登记过的指针，表项生命周期由引用计数管，
+// 并且引用计数只在 g_call_lock 里增减，避免指针被并发释放。
 static BridgeCall* g_live_calls[MAX_LIVE_CALLS];
 static int g_live_count;
 
-static HWND g_main_hwnd;
-static WNDPROC g_main_orig_proc;
-static UINT g_call_message;
+// UI 线程编组：不碰主窗口的 WndProc，只用一条装在该线程上的 WH_GETMESSAGE 钩子。
+// 该窗口/proc 链由 CSP 和 comctl32 自己管理，插件只读地拿它当“线程定位器”。
+static HWND g_ui_hwnd;
+static DWORD g_ui_thread_id;
+static HHOOK g_ui_hook;
+static volatile LONG g_pending_calls;   // 已登记、等 UI 线程执行的调用数（快速路径闸门）
+static volatile LONG g_ui_busy;         // UI 线程内部的重入保护
 
 static void Log(const char* format, ...) {
     if (!g_log) return;
@@ -274,7 +294,8 @@ static bool IsSupportedBuild() {
     static const uint8_t model_vtable_signature[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D };
     static const uint8_t read_rgb_signature[] = { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x56 };
     static const uint8_t set_rgb_signature[] = { 0x83, 0xFA, 0x01, 0x0F, 0x87 };
-    return HasBytes(g_base + 0x1BFF650, model_vtable_signature, sizeof(model_vtable_signature)) &&
+    return HasBytes(g_base + MODEL_FIRST_METHOD_RVA, model_vtable_signature,
+                    sizeof(model_vtable_signature)) &&
         HasBytes(g_base + READ_RGB_RVA, read_rgb_signature, sizeof(read_rgb_signature)) &&
         HasBytes(g_base + SET_RGB_RVA, set_rgb_signature, sizeof(set_rgb_signature));
 }
@@ -531,45 +552,23 @@ static void ExecuteCallOnUi(BridgeCall* call) {
     call->error = ERR_OK;
 }
 
-static bool RegisterCall(BridgeCall* call) {
-    bool ok = false;
-    EnterCriticalSection(&g_call_lock);
-    if (g_live_count < MAX_LIVE_CALLS) {
-        g_live_calls[g_live_count++] = call;
-        ok = true;
-    }
-    LeaveCriticalSection(&g_call_lock);
-    return ok;
-}
-
-static void UnregisterCall(BridgeCall* call) {
-    EnterCriticalSection(&g_call_lock);
-    for (int i = 0; i < g_live_count; ++i) {
-        if (g_live_calls[i] == call) {
-            g_live_calls[i] = g_live_calls[--g_live_count];
-            break;
-        }
-    }
-    LeaveCriticalSection(&g_call_lock);
-}
-
-// 只比较指针，不解引用，外部伪造的消息在这里被挡掉
-static bool IsLiveCall(const BridgeCall* call) {
-    bool found = false;
-    EnterCriticalSection(&g_call_lock);
-    for (int i = 0; i < g_live_count; ++i) {
-        if (g_live_calls[i] == call) {
-            found = true;
-            break;
-        }
-    }
-    LeaveCriticalSection(&g_call_lock);
-    return found;
-}
-
+// 引用计数在锁内递减：减到 0 时同时从登记表摘掉再释放。这样钩子在锁内扫描表时
+// 看到的对象要么还活着（可以安全加引用），要么已经不在表里，不会有“正在释放”的中间态。
 static void ReleaseCall(BridgeCall* call) {
+    bool free_call = false;
+    EnterCriticalSection(&g_call_lock);
     if (InterlockedDecrement(&call->refs) == 0) {
-        UnregisterCall(call);
+        for (int i = 0; i < g_live_count; ++i) {
+            if (g_live_calls[i] == call) {
+                g_live_calls[i] = g_live_calls[--g_live_count];
+                break;
+            }
+        }
+        free_call = true;
+    }
+    LeaveCriticalSection(&g_call_lock);
+    if (free_call) {
+        if (call->done) CloseHandle(call->done);
         free(call);
     }
 }
@@ -577,32 +576,28 @@ static void ReleaseCall(BridgeCall* call) {
 static BridgeCall* AllocCall() {
     BridgeCall* call = static_cast<BridgeCall*>(calloc(1, sizeof(BridgeCall)));
     if (!call) return nullptr;
-    call->refs = 2;  // 调用方 + 窗口消息
+    call->done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!call->done) {
+        free(call);
+        return nullptr;
+    }
+    call->refs = 1;  // 只算调用方；钩子取走时会临时加引用
     call->state = STATE_PENDING;
-    if (!RegisterCall(call)) {
+    EnterCriticalSection(&g_call_lock);
+    bool registered = false;
+    if (g_live_count < MAX_LIVE_CALLS) {
+        g_live_calls[g_live_count++] = call;
+        // 计数必须和登记在同一把锁里自增：否则钩子可能先执行、后计数，把闸门计数减成负数
+        InterlockedIncrement(&g_pending_calls);
+        registered = true;
+    }
+    LeaveCriticalSection(&g_call_lock);
+    if (!registered) {
+        CloseHandle(call->done);
         free(call);
         return nullptr;
     }
     return call;
-}
-
-static LRESULT CALLBACK MainWndProcThunk(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (g_call_message && message == g_call_message && lparam) {
-        BridgeCall* call = reinterpret_cast<BridgeCall*>(lparam);
-        if (IsLiveCall(call)) {
-            if (InterlockedCompareExchange(&call->state, STATE_RUNNING, STATE_PENDING) ==
-                STATE_PENDING) {
-                ExecuteCallOnUi(call);
-                InterlockedExchange(&call->state, STATE_DONE);
-            }
-            ReleaseCall(call);
-        }
-        return 0;
-    }
-    if (g_main_orig_proc) {
-        return CallWindowProcW(g_main_orig_proc, hwnd, message, wparam, lparam);
-    }
-    return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
 struct WindowSearch {
@@ -636,82 +631,125 @@ static HWND FindMainWindow() {
     return search.best;
 }
 
-static bool EnsureUiHost() {
+static LRESULT CALLBACK UiGetMessageHook(int code, WPARAM wparam, LPARAM lparam);
+
+// 主窗口只当“UI 线程定位器”：读它属于哪个线程，不改它的窗口过程、样式或属性。
+// 所以枚举到哪个顶层窗口都不影响正确性，只要它在该线程上（此前用 SetWindowLongPtr
+// 替换 WndProc 的做法会让 CSP/comctl32 的子类链以插件过程收尾，形成自我递归 → 栈溢出，
+// 2026-12-06 由 10 个崩溃 dump 确认，详见 docs/bridge.md）。
+static bool EnsureUiThread() {
     EnterCriticalSection(&g_ui_lock);
-    if (!g_call_message) {
-        g_call_message = RegisterWindowMessageW(L"CSPColorBridge.Call.v1");
-        if (!g_call_message) {
-            LeaveCriticalSection(&g_ui_lock);
-            Log("RegisterWindowMessage failed\n");
-            return false;
-        }
-    }
-    if (g_main_hwnd && IsWindow(g_main_hwnd) &&
-        GetWindowLongPtrW(g_main_hwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(MainWndProcThunk)) {
+    if (g_ui_hook && g_ui_thread_id && g_ui_hwnd && IsWindow(g_ui_hwnd) &&
+        GetWindowThreadProcessId(g_ui_hwnd, nullptr) == g_ui_thread_id) {
         LeaveCriticalSection(&g_ui_lock);
         return true;
     }
+
     HWND hwnd = FindMainWindow();
     if (!hwnd) {
         LeaveCriticalSection(&g_ui_lock);
-        Log("main window not found\n");
+        Log("ui window not found\n");
         return false;
     }
-    LONG_PTR current = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-    if (current != reinterpret_cast<LONG_PTR>(MainWndProcThunk)) {
-        LONG_PTR original = SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
-                                              reinterpret_cast<LONG_PTR>(MainWndProcThunk));
-        if (!original) {
+    DWORD thread_id = GetWindowThreadProcessId(hwnd, nullptr);
+    if (!thread_id) {
+        LeaveCriticalSection(&g_ui_lock);
+        Log("ui thread id unavailable\n");
+        return false;
+    }
+
+    if (g_ui_hook && g_ui_thread_id != thread_id) {
+        UnhookWindowsHookEx(g_ui_hook);
+        g_ui_hook = nullptr;
+    }
+    if (!g_ui_hook) {
+        HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, UiGetMessageHook, g_instance, thread_id);
+        if (!hook) {
             LeaveCriticalSection(&g_ui_lock);
-            Log("SetWindowLongPtr failed hwnd=%p error=%lu\n",
-                reinterpret_cast<void*>(hwnd), GetLastError());
+            Log("getmessage hook install failed thread=%lu error=%lu\n", thread_id, GetLastError());
             return false;
         }
-        g_main_orig_proc = reinterpret_cast<WNDPROC>(original);
-        Log("ui host attached hwnd=%p tid=%lu\n", reinterpret_cast<void*>(hwnd),
-            GetWindowThreadProcessId(hwnd, nullptr));
+        g_ui_hook = hook;
     }
-    g_main_hwnd = hwnd;
+    g_ui_hwnd = hwnd;
+    g_ui_thread_id = thread_id;
     LeaveCriticalSection(&g_ui_lock);
+    Log("ui message hook attached hwnd=%p tid=%lu\n", reinterpret_cast<void*>(hwnd), thread_id);
     return true;
 }
 
-// 返回 true 表示结果可用；false 时 call->error 给出原因
-static bool InvokeOnUiThread(BridgeCall* call, bool* timed_out) {
-    *timed_out = false;
-    if (!EnsureUiHost()) {
-        call->error = ERR_UI_UNAVAILABLE;
-        return false;
-    }
-    DWORD_PTR result = 0;
-    LRESULT sent = SendMessageTimeoutW(g_main_hwnd, g_call_message, 0,
-                                       reinterpret_cast<LPARAM>(call),
-                                       SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                                       UI_CALL_TIMEOUT_MS, &result);
-    if (sent == 0) {
-        DWORD last_error = GetLastError();
-        LONG previous = InterlockedCompareExchange(&call->state, STATE_ABANDONED, STATE_PENDING);
-        if (previous == STATE_PENDING) {
-            // 只有超时才代表消息还留在队列里、稍后会被窗口过程释放；其他错误消息没有入队
-            if (last_error != ERROR_TIMEOUT) ReleaseCall(call);
-            *timed_out = true;
-            call->error = (last_error == ERROR_TIMEOUT) ? ERR_UI_TIMEOUT : ERR_UI_UNAVAILABLE;
-            return false;
+// 在 CSP UI 线程执行登记的调用：由该线程的 GetMessage/PeekMessage 触发，不经过任何
+// 窗口过程，因此不会和 CSP/comctl32 的子类链互相调用。没活儿时只做一次原子读。
+// 执行期间可能触发 CSP 重绘、重新抽消息：用 g_ui_busy 挡住嵌套，剩下的一次由外层跑完。
+static LRESULT CALLBACK UiGetMessageHook(int code, WPARAM wparam, LPARAM lparam) {
+    if (code == HC_ACTION && g_pending_calls > 0 &&
+        InterlockedCompareExchange(&g_ui_busy, 1, 0) == 0) {
+        for (;;) {
+            BridgeCall* batch[MAX_LIVE_CALLS];
+            int count = 0;
+            EnterCriticalSection(&g_call_lock);
+            for (int i = 0; i < g_live_count && count < MAX_LIVE_CALLS; ++i) {
+                BridgeCall* call = g_live_calls[i];
+                if (call->state == STATE_PENDING) {
+                    InterlockedIncrement(&call->refs);   // 锁内加引用，防止被并发释放
+                    batch[count++] = call;
+                }
+            }
+            LeaveCriticalSection(&g_call_lock);
+
+            for (int i = 0; i < count; ++i) {
+                BridgeCall* call = batch[i];
+                if (InterlockedCompareExchange(&call->state, STATE_RUNNING, STATE_PENDING) ==
+                    STATE_PENDING) {
+                    ExecuteCallOnUi(call);
+                    InterlockedExchange(&call->state, STATE_DONE);
+                    SetEvent(call->done);
+                    InterlockedDecrement(&g_pending_calls);
+                }
+                ReleaseCall(call);
+            }
+            if (count == 0) break;
         }
-        // UI 已经开始执行，结果未知
-        *timed_out = true;
-        call->error = ERR_UI_TIMEOUT;
-        return false;
+        InterlockedExchange(&g_ui_busy, 0);
     }
-    // SendMessage 返回但消息没被我们的窗口过程接住（子类化失效等），消息引用不会有人释放
-    if (InterlockedCompareExchange(&call->state, STATE_DONE, STATE_DONE) != STATE_DONE) {
-        InterlockedCompareExchange(&call->state, STATE_ABANDONED, STATE_PENDING);
-        *timed_out = true;
+    return CallNextHookEx(g_ui_hook, code, wparam, lparam);
+}
+
+// 返回 ERR_OK 表示调用已执行、结果可读；其他返回值只保证错误码，不能读结果字段
+// （超时后调用可能还在 UI 线程上跑，引用计数会把它的生命周期管到执行结束）。
+static int InvokeOnUiThread(BridgeCall* call) {
+    if (!EnsureUiThread()) {
+        if (InterlockedCompareExchange(&call->state, STATE_DONE, STATE_DONE) == STATE_DONE) {
+            return ERR_OK;  // 没先唤醒也被别的消息顺手执行了
+        }
+        if (InterlockedCompareExchange(&call->state, STATE_ABANDONED, STATE_PENDING) ==
+            STATE_PENDING) {
+            InterlockedDecrement(&g_pending_calls);
+        }
         call->error = ERR_UI_UNAVAILABLE;
-        ReleaseCall(call);
-        return false;
+        return ERR_UI_UNAVAILABLE;
     }
-    return true;
+
+    // 唤醒 UI 线程：线程消息 + 主窗口消息各发一条，任一条能被它的消息循环取到就够。
+    // 都是 WM_NULL，不改变任何状态；只用 Post，不等它的窗口过程。
+    DWORD thread_id = 0;
+    HWND hwnd = nullptr;
+    EnterCriticalSection(&g_ui_lock);
+    thread_id = g_ui_thread_id;
+    hwnd = g_ui_hwnd;
+    LeaveCriticalSection(&g_ui_lock);
+    PostThreadMessageW(thread_id, WM_NULL, 0, 0);
+    if (hwnd) PostMessageW(hwnd, WM_NULL, 0, 0);
+
+    if (WaitForSingleObject(call->done, UI_CALL_TIMEOUT_MS) == WAIT_OBJECT_0) {
+        return ERR_OK;
+    }
+    if (InterlockedCompareExchange(&call->state, STATE_ABANDONED, STATE_PENDING) ==
+        STATE_PENDING) {
+        InterlockedDecrement(&g_pending_calls);   // 没人会再执行它，自己把闸门计数还回去
+    }
+    call->error = ERR_UI_TIMEOUT;
+    return ERR_UI_TIMEOUT;
 }
 
 static bool JsonString(const char* json, const char* key, char* out, size_t capacity) {
@@ -814,7 +852,8 @@ static const char* OpName(int op) {
     case OP_SET_SUB: return "set_sub";
     case OP_HISTORY: return "history";
     case OP_STATUS: return "status";
-    default: return "ping";
+    case OP_PING: return "ping";
+    default: return "unknown";
     }
 }
 
@@ -831,12 +870,16 @@ static const char* ErrorText(int error) {
     }
 }
 
+static void WriteError(char* response, size_t response_size, const char* error) {
+    sprintf_s(response, response_size, "{\"ok\":false,\"error\":\"%s\"}\n", error);
+}
+
 static void MakeResponse(const char* request, char* response, size_t response_size) {
     int op = OP_NONE;
     uint8_t red = 0, green = 0, blue = 0;
     int limit = DEFAULT_HISTORY_LIMIT;
     if (!ParseRequest(request, &op, &red, &green, &blue, &limit)) {
-        strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+        WriteError(response, response_size, "invalid request");
         return;
     }
     if (op == OP_PING) {
@@ -844,23 +887,23 @@ static void MakeResponse(const char* request, char* response, size_t response_si
         return;
     }
     if (!g_supported_build) {
-        strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"unsupported CSP build\"}\n");
+        WriteError(response, response_size, ErrorText(ERR_UNSUPPORTED));
         return;
     }
     if (op == OP_HISTORY) {
         if (!EnsureHistory()) {
-            strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"color history unavailable\"}\n");
+            WriteError(response, response_size, ErrorText(ERR_HISTORY_UNAVAILABLE));
             Log("history unavailable\n");
             return;
         }
     } else if (!EnsureModel()) {
-        strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"color model not ready\"}\n");
+        WriteError(response, response_size, ErrorText(ERR_NOT_READY));
         return;
     }
 
     BridgeCall* call = AllocCall();
     if (!call) {
-        strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"out of memory\"}\n");
+        WriteError(response, response_size, "too many pending calls");
         return;
     }
     call->op = op;
@@ -869,19 +912,17 @@ static void MakeResponse(const char* request, char* response, size_t response_si
     call->blue = blue;
     call->limit = limit;
 
-    bool timed_out = false;
-    bool invoked = InvokeOnUiThread(call, &timed_out);
-    if (!invoked) {
-        int error = call->error ? call->error : ERR_UI_UNAVAILABLE;
-        sprintf_s(response, response_size, "{\"ok\":false,\"error\":\"%s\"}\n", ErrorText(error));
-        Log("%s failed: %s\n", OpName(op), ErrorText(error));
-        ReleaseCall(call);
+    int outcome = InvokeOnUiThread(call);
+    if (outcome != ERR_OK) {
+        WriteError(response, response_size, ErrorText(outcome));
+        Log("%s failed: %s\n", OpName(op), ErrorText(outcome));
+        ReleaseCall(call);  // 调用方引用；超时后仍在 UI 线程执行的由钩子引用收尾
         return;
     }
 
     if (!call->ok) {
         int error = call->error ? call->error : ERR_NOT_READY;
-        sprintf_s(response, response_size, "{\"ok\":false,\"error\":\"%s\"}\n", ErrorText(error));
+        WriteError(response, response_size, ErrorText(error));
         Log("%s failed: %s\n", OpName(op), ErrorText(error));
     } else if (op == OP_HISTORY) {
         size_t used = 0;
@@ -924,13 +965,14 @@ static void MakeResponse(const char* request, char* response, size_t response_si
 // ---------------- 事件通道（热键） ----------------
 //
 // 外部程序连 \\.\pipe\CSPColorBridgeEvents 注册热键；CSP 在前台按下时推一行 JSON。
-// 不注册全局热键：WH_KEYBOARD 钩子装在 CSP 的 UI 线程上，只有该线程收到键盘消息时才会命中。
+// 不注册全局热键：WH_KEYBOARD_LL 钩子装在本进程自己的消息循环线程上，回调里先判断
+// 前台窗口是否属于本进程，别的程序前台时完全不处理。
 // 没有绑定时不装钩子，因此插件加载后对 CSP 行为零影响。
 
 static const wchar_t* EVENT_PIPE_NAME = L"\\\\.\\pipe\\CSPColorBridgeEvents";
 static const int EVENT_CLIENT_SLOTS = 4;
 static const int MAX_HOTKEY_BINDINGS = 64;
-static const int HOTKEY_RING_CAPACITY = 128;
+static const int HOTKEY_EVENT_QUEUE = 32;
 static const size_t MAX_HOTKEY_ID_LENGTH = 63;
 
 struct HotkeyBinding {
@@ -944,142 +986,324 @@ struct HotkeyBinding {
     bool swallow;
 };
 
-struct HotkeyEventRecord {
-    int owner;
-    int owner_generation;
-    char id[64];
-    char keys[80];
-    uint32_t vk;
-    uint32_t mods;
-    bool swallowed;
-    ULONGLONG tick;
-};
-
 struct EventClient {
-    CRITICAL_SECTION write_lock;
+    CRITICAL_SECTION write_lock;   // 保护 pipe 句柄的写入与关闭
+    CRITICAL_SECTION queue_lock;   // 保护 queue / q_head / q_count
     HANDLE pipe;
+    HANDLE wake;
+    HANDLE read_event;
+    HANDLE write_event;
+    OVERLAPPED read_ov;
+    OVERLAPPED write_ov;
+    volatile LONG closing;
     int slot;
     bool active;
     LONG generation;
+    int q_head;
+    int q_count;
+    struct QueuedEvent {
+        int generation;
+        char line[4096];
+    } queue[HOTKEY_EVENT_QUEUE];
 };
 
 static HotkeyBinding g_bindings[MAX_HOTKEY_BINDINGS];
 static SRWLOCK g_binding_lock = SRWLOCK_INIT;
 static volatile LONG g_binding_count;
-static HotkeyEventRecord g_event_ring[HOTKEY_RING_CAPACITY];
-static volatile LONG g_event_head;
-static volatile LONG g_event_tail;
-static HANDLE g_event_signal;
+// 事件投递走每客户端独立队列（见 EventClient::queue），不用全局环形缓冲：
+// 一个客户端不读只影响它自己，队列满时丢最旧的一条。
 static EventClient g_event_clients[EVENT_CLIENT_SLOTS];
 static CRITICAL_SECTION g_client_lock;
 static CRITICAL_SECTION g_hook_lock;
 static HHOOK g_keyboard_hook;
 static uint32_t g_swallowed_vk;
+static uint32_t g_hook_mods;   // 钩子线程自己跟踪的修饰键状态（回调线程没有消息队列）
 static bool g_event_system_started;
 
 static int BindingCount() {
     return static_cast<int>(g_binding_count);
 }
 
+// 钩子回调线程没有消息队列，GetKeyState 读到的是过期状态，所以修饰键由钩子自己跟踪。
+// 这个函数只用于装钩子那一刻把"已经按住的修饰键"补进初始状态，因此用 GetAsyncKeyState。
 static uint32_t CurrentModifiers() {
     uint32_t mods = 0;
-    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= HOTKEY_MOD_CTRL;
-    if (GetKeyState(VK_SHIFT) & 0x8000) mods |= HOTKEY_MOD_SHIFT;
-    if (GetKeyState(VK_MENU) & 0x8000) mods |= HOTKEY_MOD_ALT;
-    if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) {
+    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= HOTKEY_MOD_CTRL;
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= HOTKEY_MOD_SHIFT;
+    if (GetAsyncKeyState(VK_MENU) & 0x8000) mods |= HOTKEY_MOD_ALT;
+    if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) {
         mods |= HOTKEY_MOD_WIN;
     }
     return mods;
 }
 
-// 钩子只做拷贝和入环，不写文件、不加锁以外的阻塞操作
-static void PushHotkeyEvent(const HotkeyBinding& binding) {
-    LONG head = g_event_head;
-    if (head - g_event_tail >= HOTKEY_RING_CAPACITY) return;  // 满了就丢，绝不阻塞输入
-    HotkeyEventRecord* record = &g_event_ring[head % HOTKEY_RING_CAPACITY];
-    record->owner = binding.owner;
-    record->owner_generation = binding.owner_generation;
-    strncpy_s(record->id, sizeof(record->id), binding.id, _TRUNCATE);
-    strncpy_s(record->keys, sizeof(record->keys), binding.keys, _TRUNCATE);
-    record->vk = binding.vk;
-    record->mods = binding.mods;
-    record->swallowed = binding.swallow;
-    record->tick = GetTickCount64();
-    MemoryBarrier();
-    InterlockedIncrement(&g_event_head);
-    if (g_event_signal) SetEvent(g_event_signal);
+// 所有服务端→客户端的数据（事件与请求应答）都走同一条队列，由每客户端写线程串行发出。
+// 入队永不阻塞；队列满时丢最旧的一条。
+static bool EnqueueClientLine(int slot, int generation, const char* line) {
+    if (slot < 0 || slot >= EVENT_CLIENT_SLOTS || !line || !*line) return false;
+    EventClient* client = &g_event_clients[slot];
+
+    EnterCriticalSection(&client->queue_lock);
+    int index;
+    if (client->q_count == HOTKEY_EVENT_QUEUE) {
+        // 满了：丢最旧，保住最新事件
+        index = client->q_head;
+        client->q_head = (client->q_head + 1) % HOTKEY_EVENT_QUEUE;
+        --client->q_count;
+    } else {
+        index = (client->q_head + client->q_count) % HOTKEY_EVENT_QUEUE;
+    }
+    client->queue[index].generation = generation;
+    strncpy_s(client->queue[index].line, sizeof(client->queue[index].line), line, _TRUNCATE);
+    ++client->q_count;
+    LeaveCriticalSection(&client->queue_lock);
+
+    if (client->wake) SetEvent(client->wake);
+    return true;
 }
 
-static LRESULT CALLBACK KeyboardProc(int code, WPARAM wparam, LPARAM lparam) {
-    if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wparam, lparam);
+// 钩子回调只做格式化 + 入队：这里绝不能写文件或做其他阻塞操作。
+// WH_KEYBOARD_LL 是系统级钩子，回调超时（LowLevelHooksTimeout，默认 300 ms）会被系统静默卸载。
+static void PushHotkeyEvent(const HotkeyBinding& binding) {
+    if (binding.owner < 0 || binding.owner >= EVENT_CLIENT_SLOTS) return;
 
-    uint32_t vk = static_cast<uint32_t>(wparam);
-    bool is_key_up = (lparam & 0x80000000u) != 0;
-    bool was_down = (lparam & 0x40000000u) != 0;
+    char line[512] = {};
+    sprintf_s(line, sizeof(line),
+              "{\"event\":\"hotkey\",\"id\":\"%s\",\"keys\":\"%s\",\"vk\":%u,\"swallowed\":%s,"
+              "\"at\":%llu}\n",
+              binding.id, binding.keys, binding.vk, binding.swallow ? "true" : "false",
+              static_cast<unsigned long long>(GetTickCount64()));
+    EnqueueClientLine(binding.owner, binding.owner_generation, line);
+}
+
+// ---- 文本编辑门控 ----
+// CSP 在文本输入时抑制单键快捷键；其内部判断分支没有还原，但两条编辑路径的构造函数/析构函数
+// 已实机核对（docs/reverse-engineering.md 第 15、16 条）。这里用硬件执行断点跟踪实例计数：
+// 计数 > 0 表示正在文本编辑，键盘钩子不触发、也不吞键。开销只发生在进入/退出编辑时。
+
+static volatile LONG g_edit_object_count;
+static bool g_edit_gate_installed;
+static PVOID g_edit_gate_veh;
+static DWORD g_last_suppress_log;
+
+static LONG WINAPI EditGateExceptionHandler(PEXCEPTION_POINTERS info) {
+    if (!info || !info->ExceptionRecord || !info->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    uintptr_t rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
+    if (rip == g_base + EDIT_BOX_CTOR_RVA || rip == g_base + TEXT_LAYER_EDIT_CTOR_RVA) {
+        InterlockedIncrement(&g_edit_object_count);
+    } else if (rip == g_base + EDIT_BOX_DTOR_RVA || rip == g_base + TEXT_LAYER_EDIT_DTOR_RVA) {
+        LONG value = InterlockedDecrement(&g_edit_object_count);
+        if (value < 0) InterlockedExchange(&g_edit_object_count, 0);
+    } else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    // 硬件执行断点命中后置 RF，避免同一指令重复触发
+    info->ContextRecord->EFlags |= 0x10000;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static HWND HotkeyTargetWindow() {
+    // 编辑门控只能装在 CSP 主 UI 线程上（ctor/dtor 都在该线程执行）。这里必须用编组钩子
+    // 已经挂上的那个窗口所属的线程：运行期重新枚举可能选到另一个顶层窗口，装到别的线程
+    // 会完全收不到命中（2026-12-05 实测踩过）。
+    if (g_ui_hwnd && IsWindow(g_ui_hwnd)) return g_ui_hwnd;
+    return FindMainWindow();
+}
+
+static bool InstallEditGateBreakpoints() {
+    if (g_edit_gate_installed) return true;
+    EnsureUiThread();
+
+    if (!g_edit_gate_veh) {
+        g_edit_gate_veh = AddVectoredExceptionHandler(1, EditGateExceptionHandler);
+        if (!g_edit_gate_veh) {
+            Log("edit gate: AddVectoredExceptionHandler failed\n");
+            return false;
+        }
+    }
+
+    HWND main = HotkeyTargetWindow();
+    if (!main) {
+        Log("edit gate skipped: main window not available\n");
+        return false;
+    }
+    DWORD thread_id = GetWindowThreadProcessId(main, nullptr);
+    HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
+                               FALSE, thread_id);
+    if (!thread) {
+        Log("edit gate: OpenThread failed error=%lu\n", GetLastError());
+        return false;
+    }
+
+    bool ok = false;
+    if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+        CONTEXT context = {};
+        context.ContextFlags = CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(thread, &context)) {
+            context.Dr0 = g_base + EDIT_BOX_CTOR_RVA;
+            context.Dr1 = g_base + EDIT_BOX_DTOR_RVA;
+            context.Dr2 = g_base + TEXT_LAYER_EDIT_CTOR_RVA;
+            context.Dr3 = g_base + TEXT_LAYER_EDIT_DTOR_RVA;
+            context.Dr6 = 0;
+            context.Dr7 = 0x55;               // L0-L3 启用，RW=00 执行，LEN=00
+            ok = SetThreadContext(thread, &context) != FALSE;
+            if (!ok) Log("edit gate: SetThreadContext failed error=%lu\n", GetLastError());
+        } else {
+            Log("edit gate: GetThreadContext failed error=%lu\n", GetLastError());
+        }
+        ResumeThread(thread);
+    } else {
+        Log("edit gate: SuspendThread failed error=%lu\n", GetLastError());
+    }
+    CloseHandle(thread);
+    if (!ok) return false;
+
+    g_edit_gate_installed = true;
+    Log("edit gate installed hwnd=%p tid=%lu\n", reinterpret_cast<void*>(main), thread_id);
+    return true;
+}
+
+static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wparam, LPARAM lparam) {
+    if (code != HC_ACTION) return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
+
+    const KBDLLHOOKSTRUCT* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+    uint32_t vk = info->vkCode;
+    bool is_key_up = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
+
+    // 只在 CSP 自身是前台时响应：效果等价于“CSP 内热键”，不干扰其他程序
+    HWND fg = GetForegroundWindow();
+    DWORD fg_pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+    bool in_csp = fg_pid == GetCurrentProcessId();
+
+    static bool s_key_down[256] = {};
+
+    // 修饰键状态由钩子自己跟踪：低层钩子回调线程没有消息队列，
+    // GetKeyState 会读到无效/过期状态，导致裸键被误判成带修饰。
+    switch (vk) {
+    case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        if (is_key_up) g_hook_mods &= ~HOTKEY_MOD_CTRL; else g_hook_mods |= HOTKEY_MOD_CTRL;
+        break;
+    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+        if (is_key_up) g_hook_mods &= ~HOTKEY_MOD_SHIFT; else g_hook_mods |= HOTKEY_MOD_SHIFT;
+        break;
+    case VK_MENU: case VK_LMENU: case VK_RMENU:
+        if (is_key_up) g_hook_mods &= ~HOTKEY_MOD_ALT; else g_hook_mods |= HOTKEY_MOD_ALT;
+        break;
+    case VK_LWIN: case VK_RWIN:
+        if (is_key_up) g_hook_mods &= ~HOTKEY_MOD_WIN; else g_hook_mods |= HOTKEY_MOD_WIN;
+        break;
+    default: break;
+    }
 
     if (is_key_up) {
-        // 吞掉 keydown 后，对应的 keyup 也一起吞，避免 CSP 看到孤立的抬起事件
+        if (vk < 256) s_key_down[vk] = false;
         if (g_swallowed_vk && g_swallowed_vk == vk) {
             g_swallowed_vk = 0;
             return 1;
         }
-        return CallNextHookEx(nullptr, code, wparam, lparam);
+        return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
     }
-    if (was_down) return CallNextHookEx(nullptr, code, wparam, lparam);  // 自动重复只算一次
-    if (g_swallowed_vk == vk) g_swallowed_vk = 0;  // 上次 keyup 丢失时复位
-    if (BindingCount() == 0) return CallNextHookEx(nullptr, code, wparam, lparam);
 
-    uint32_t mods = CurrentModifiers();
+    if (vk < 256) {
+        if (s_key_down[vk]) return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);  // 自动重复只算一次
+        s_key_down[vk] = true;
+    }
+    // 上一次 keyup 丢失（切窗口、钩子中途安装）时复位，避免这一轮抬起被误吞
+    if (g_swallowed_vk == vk) g_swallowed_vk = 0;
+
+    if (!in_csp) return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
+    if (BindingCount() == 0) return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
+
+    uint32_t mods = g_hook_mods;
+    bool editing = g_edit_object_count > 0;
+    bool matched = false;
     bool swallowed = false;
     AcquireSRWLockShared(&g_binding_lock);
     for (int i = 0; i < MAX_HOTKEY_BINDINGS; ++i) {
         const HotkeyBinding& binding = g_bindings[i];
         if (!binding.used) continue;
         if (!HotkeyMatches(ParsedHotkey{binding.vk, binding.mods}, vk, mods)) continue;
+        matched = true;
+        if (editing) continue;  // 文本编辑中：CSP 自己会吃掉这个键，我们既不触发也不吞
         PushHotkeyEvent(binding);
         if (binding.swallow) swallowed = true;
     }
     ReleaseSRWLockShared(&g_binding_lock);
 
+    if (matched && editing) {
+        // 只有诊断需要的一行，且只在 verbose 模式下写：钩子回调里做文件 I/O 会拖慢全系统按键。
+        if (g_verbose) {
+            DWORD now = GetTickCount();
+            if (now - g_last_suppress_log > 2000) {
+                g_last_suppress_log = now;
+                LogSuccess("hotkey suppressed while text editing vk=%u\n", vk);
+            }
+        }
+        return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
+    }
+    if (!matched) return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
+
     if (swallowed) {
         g_swallowed_vk = vk;
         return 1;
     }
-    return CallNextHookEx(nullptr, code, wparam, lparam);
+    return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
 }
 
-// 懒安装：只有存在绑定、且能找到 CSP 主窗口时才装钩子；装上后不再卸载（空表时钩子几乎零成本）
+// 低层键盘钩子的回调只能在“装钩子且正在抽消息”的线程上收到。
+// 插件自己的客户端/广播线程不抽消息，所以单独开一个只跑消息循环的线程。
+static HANDLE g_hook_thread;
+static HANDLE g_hook_ready;
+
+static DWORD WINAPI HookThreadProc(void*) {
+    g_keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, g_instance, 0);
+    if (!g_keyboard_hook) {
+        Log("hotkey low-level hook install failed error=%lu\n", GetLastError());
+        SetEvent(g_hook_ready);
+        return 0;
+    }
+    // 装钩子时可能已经按着修饰键，先补进初始状态，避免裸键被误判
+    g_hook_mods = CurrentModifiers();
+    Log("hotkey low-level hook installed thread=%lu (filtered to this process)\n",
+        GetCurrentThreadId());
+    SetEvent(g_hook_ready);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+// 懒安装：只有存在绑定时才装钩子；装上后不再卸载（空表时钩子几乎零成本）
 static bool EnsureKeyboardHook() {
-    bool armed = false;
-    static DWORD last_failure_log = 0;
     EnterCriticalSection(&g_hook_lock);
     if (g_keyboard_hook) {
-        armed = true;
-    } else if (BindingCount() > 0) {
-        HWND main = FindMainWindow();
-        if (main) {
-            DWORD thread_id = GetWindowThreadProcessId(main, nullptr);
-            g_keyboard_hook = SetWindowsHookExW(WH_KEYBOARD, KeyboardProc, g_instance, thread_id);
-            if (g_keyboard_hook) {
-                Log("hotkey hook installed tid=%lu\n", thread_id);
-                armed = true;
-            } else {
-                DWORD now = GetTickCount();
-                if (now - last_failure_log > 60000) {
-                    last_failure_log = now;
-                    Log("hotkey hook install failed error=%lu\n", GetLastError());
-                }
-            }
-        } else {
-            DWORD now = GetTickCount();
-            if (now - last_failure_log > 60000) {
-                last_failure_log = now;
-                Log("hotkey hook pending: main window not found\n");
-            }
-        }
+        LeaveCriticalSection(&g_hook_lock);
+        InstallEditGateBreakpoints();
+        return true;
+    }
+    if (BindingCount() == 0) {
+        LeaveCriticalSection(&g_hook_lock);
+        return false;
+    }
+    if (!g_hook_thread) {
+        if (!g_hook_ready) g_hook_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_hook_thread = CreateThread(nullptr, 0, HookThreadProc, nullptr, 0, nullptr);
+        if (!g_hook_thread) Log("hotkey hook thread creation failed\n");
     }
     LeaveCriticalSection(&g_hook_lock);
-    return armed;
+
+    if (g_hook_ready) WaitForSingleObject(g_hook_ready, 5000);
+    if (g_keyboard_hook) InstallEditGateBreakpoints();
+    return g_keyboard_hook != nullptr;
 }
 
 static bool IsSafeHotkeyId(const char* id) {
@@ -1136,7 +1360,7 @@ static bool AddBinding(int owner, const char* id, const char* keys, bool swallow
         added = !binding.used;
         binding.used = true;
         binding.owner = owner;
-        binding.owner_generation = g_event_clients[owner].generation;
+        binding.owner_generation = InterlockedCompareExchange(&g_event_clients[owner].generation, 0, 0);
         strncpy_s(binding.id, sizeof(binding.id), id, _TRUNCATE);
         strncpy_s(binding.keys, sizeof(binding.keys), keys, _TRUNCATE);
         binding.vk = parsed.vk;
@@ -1190,9 +1414,15 @@ static int ClaimClientSlot(HANDLE pipe) {
     EnterCriticalSection(&g_client_lock);
     for (int i = 0; i < EVENT_CLIENT_SLOTS; ++i) {
         if (!g_event_clients[i].active) {
-            g_event_clients[i].active = true;
-            g_event_clients[i].pipe = pipe;
-            InterlockedIncrement(&g_event_clients[i].generation);
+            EventClient* client = &g_event_clients[i];
+            client->active = true;
+            client->pipe = pipe;
+            InterlockedExchange(&client->closing, 0);
+            EnterCriticalSection(&client->queue_lock);
+            client->q_head = 0;
+            client->q_count = 0;
+            LeaveCriticalSection(&client->queue_lock);
+            InterlockedIncrement(&client->generation);
             slot = i;
             break;
         }
@@ -1204,37 +1434,30 @@ static int ClaimClientSlot(HANDLE pipe) {
 static void ReleaseClientSlot(int slot) {
     if (slot < 0 || slot >= EVENT_CLIENT_SLOTS) return;
     EventClient* client = &g_event_clients[slot];
-    EnterCriticalSection(&client->write_lock);
+
+    // 先让写线程和读线程退出等待，再在 write_lock 里关句柄：
+    // write_lock 被写线程持有到自己的重叠写完成/取消为止，这样不会在半途关句柄。
+    InterlockedExchange(&client->closing, 1);
     HANDLE pipe = client->pipe;
+    if (pipe) {
+        CancelIoEx(pipe, &client->read_ov);
+        CancelIoEx(pipe, &client->write_ov);
+    }
+    EnterCriticalSection(&client->write_lock);
     client->pipe = nullptr;
-    LeaveCriticalSection(&client->write_lock);
     if (pipe) CloseHandle(pipe);
+    LeaveCriticalSection(&client->write_lock);
+
     EnterCriticalSection(&g_client_lock);
     client->active = false;
     LeaveCriticalSection(&g_client_lock);
 }
 
-static void ClientSend(int slot, const char* line) {
+// 代次由调用方传入：槽位可能已被新连接复用，代次不一致的排队数据在写出前丢弃，
+// 避免把上一条连接的事件投给下一个客户端。
+static void ClientSend(int slot, int generation, const char* line) {
     if (slot < 0 || slot >= EVENT_CLIENT_SLOTS) return;
-    EventClient* client = &g_event_clients[slot];
-    EnterCriticalSection(&client->write_lock);
-    if (client->pipe && line && *line) {
-        DWORD written = 0;
-        WriteFile(client->pipe, line, static_cast<DWORD>(strlen(line)), &written, nullptr);
-    }
-    LeaveCriticalSection(&client->write_lock);
-}
-
-// 事件版：槽位可能已被新连接复用，代次不一致就丢弃，避免把事件投给下一个客户端
-static void ClientSendEvent(int slot, int generation, const char* line) {
-    if (slot < 0 || slot >= EVENT_CLIENT_SLOTS) return;
-    EventClient* client = &g_event_clients[slot];
-    EnterCriticalSection(&client->write_lock);
-    if (client->pipe && client->generation == generation && line && *line) {
-        DWORD written = 0;
-        WriteFile(client->pipe, line, static_cast<DWORD>(strlen(line)), &written, nullptr);
-    }
-    LeaveCriticalSection(&client->write_lock);
+    EnqueueClientLine(slot, generation, line);
 }
 
 static bool JsonBoolTrue(const char* json, const char* key) {
@@ -1269,7 +1492,7 @@ static void HandleEventRequest(int slot, const char* request, char* response,
                                size_t response_size) {
     char op[32] = {};
     if (!JsonString(request, "\"op\"", op, sizeof(op))) {
-        strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+        WriteError(response, response_size, "invalid request");
         return;
     }
     if (strcmp(op, "ping") == 0) {
@@ -1281,7 +1504,7 @@ static void HandleEventRequest(int slot, const char* request, char* response,
         char keys[80] = {};
         if (!JsonString(request, "\"id\"", id, sizeof(id)) ||
             !JsonString(request, "\"keys\"", keys, sizeof(keys))) {
-            strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+            WriteError(response, response_size, "invalid request");
             return;
         }
         char error[64] = {};
@@ -1299,7 +1522,7 @@ static void HandleEventRequest(int slot, const char* request, char* response,
     if (strcmp(op, "unbind") == 0) {
         char id[64] = {};
         if (!JsonString(request, "\"id\"", id, sizeof(id))) {
-            strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+            WriteError(response, response_size, "invalid request");
             return;
         }
         RemoveBinding(slot, id);
@@ -1315,31 +1538,45 @@ static void HandleEventRequest(int slot, const char* request, char* response,
         BuildBindingList(slot, response, response_size);
         return;
     }
-    strcpy_s(response, response_size, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+    WriteError(response, response_size, "invalid request");
+}
+
+// 读请求字节：句柄是重叠模式，必须带 OVERLAPPED；一次只读一个字节，保持原来的行解析逻辑
+static bool ReadRequestByte(int slot, char* out) {
+    EventClient* client = &g_event_clients[slot];
+    HANDLE pipe = client->pipe;
+    if (!pipe || !out) return false;
+    DWORD read = 0;
+    if (ReadFile(pipe, out, 1, &read, &client->read_ov)) return read == 1;
+    if (GetLastError() != ERROR_IO_PENDING) return false;
+    if (WaitForSingleObject(client->read_event, INFINITE) != WAIT_OBJECT_0) return false;
+    DWORD transferred = 0;
+    if (!GetOverlappedResult(pipe, &client->read_ov, &transferred, FALSE)) return false;
+    return transferred == 1;
 }
 
 static DWORD WINAPI EventClientThread(LPVOID parameter) {
     int slot = static_cast<int>(reinterpret_cast<intptr_t>(parameter));
     EventClient* client = &g_event_clients[slot];
-    HANDLE pipe = client->pipe;
+    // 本连接在槽位上的代次：本线程独占该槽直到 ReleaseClientSlot，取一次即可
+    const int generation = InterlockedCompareExchange(&client->generation, 0, 0);
 
-    char hello[128] = {};
+    char hello[160] = {};
     sprintf_s(hello, sizeof(hello),
-              "{\"event\":\"hello\",\"protocol\":1,\"armed\":%s}\n",
-              g_keyboard_hook ? "true" : "false");
-    ClientSend(slot, hello);
-    Log("event client connected slot=%d\n", slot);
+              "{\"event\":\"hello\",\"protocol\":1,\"armed\":%s,\"edit_gate\":%s}\n",
+              g_keyboard_hook ? "true" : "false", g_edit_gate_installed ? "true" : "false");
+    ClientSend(slot, generation, hello);
+    Log("event client connected slot=%d gen=%d\n", slot, generation);
 
     char request[1024] = {};
     size_t used = 0;
     char byte = 0;
-    DWORD read = 0;
-    while (ReadFile(pipe, &byte, 1, &read, nullptr) && read == 1) {
+    while (ReadRequestByte(slot, &byte)) {
         if (byte == '\n') {
             request[used] = 0;
             char response[8192] = {};
             HandleEventRequest(slot, request, response, sizeof(response));
-            ClientSend(slot, response);
+            ClientSend(slot, generation, response);
             used = 0;
             memset(request, 0, sizeof(request));
         } else if (used + 1 < sizeof(request)) {
@@ -1352,17 +1589,51 @@ static DWORD WINAPI EventClientThread(LPVOID parameter) {
     return 0;
 }
 
+static bool ConnectPipeOverlapped(HANDLE pipe) {
+    OVERLAPPED ov = {};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return false;
+
+    BOOL connected = ConnectNamedPipe(pipe, &ov);
+    bool ok = false;
+    if (connected) {
+        ok = true;
+    } else {
+        DWORD error = GetLastError();
+        if (error == ERROR_PIPE_CONNECTED) {
+            ok = true;
+        } else if (error == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ov.hEvent, INFINITE) == WAIT_OBJECT_0) {
+                DWORD transferred = 0;
+                ok = GetOverlappedResult(pipe, &ov, &transferred, FALSE) != FALSE;
+            }
+        }
+    }
+    CloseHandle(ov.hEvent);
+    return ok;
+}
+
 static DWORD WINAPI EventServerThread(LPVOID) {
     for (;;) {
-        HANDLE pipe = CreateNamedPipeW(EVENT_PIPE_NAME, PIPE_ACCESS_DUPLEX,
+        // 绑定先到、主窗口后到（CSP 启动早期）时补装门控。
+        // 限频 5 秒：装门控要挂起一次 UI 线程，不能每次连接都试。
+        static DWORD s_gate_retry_tick = 0;
+        if (BindingCount() > 0 && !g_edit_gate_installed) {
+            DWORD now = GetTickCount();
+            if (!s_gate_retry_tick || now - s_gate_retry_tick > 5000) {
+                s_gate_retry_tick = now;
+                InstallEditGateBreakpoints();
+            }
+        }
+        HANDLE pipe = CreateNamedPipeW(EVENT_PIPE_NAME,
+                                       PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                       EVENT_CLIENT_SLOTS, 4096, 4096, 0, nullptr);
+                                       EVENT_CLIENT_SLOTS, 65536, 65536, 0, nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
             Sleep(1000);
             continue;
         }
-        BOOL connected = ConnectNamedPipe(pipe, nullptr);
-        if (!connected && GetLastError() != ERROR_PIPE_CONNECTED) {
+        if (!ConnectPipeOverlapped(pipe)) {
             CloseHandle(pipe);
             continue;
         }
@@ -1384,58 +1655,110 @@ static DWORD WINAPI EventServerThread(LPVOID) {
     }
 }
 
-static void FormatHotkeyEvent(const HotkeyEventRecord& record, char* buffer, size_t size) {
-    sprintf_s(buffer, size,
-              "{\"event\":\"hotkey\",\"id\":\"%s\",\"keys\":\"%s\",\"vk\":%u,\"swallowed\":%s,"
-              "\"at\":%llu}\n",
-              record.id, record.keys, record.vk, record.swallowed ? "true" : "false",
-              static_cast<unsigned long long>(record.tick));
-}
+static DWORD WINAPI EventWriterThread(LPVOID param) {
+    int slot = static_cast<int>(reinterpret_cast<intptr_t>(param));
+    EventClient* client = &g_event_clients[slot];
+    if (!client->wake) return 0;   // 初始化失败：不进入等待，否则 WaitForSingleObject(NULL) 会立即返回并空转
 
-static DWORD WINAPI EventBroadcastThread(LPVOID) {
     for (;;) {
-        WaitForSingleObject(g_event_signal, 2000);
-        ResetEvent(g_event_signal);
+        WaitForSingleObject(client->wake, INFINITE);
+        for (;;) {
+            if (InterlockedCompareExchange(&client->closing, 0, 0)) break;
 
-        LONG tail = g_event_tail;
-        LONG head = g_event_head;
-        while (tail < head) {
-            const HotkeyEventRecord& record = g_event_ring[tail % HOTKEY_RING_CAPACITY];
-            char line[256] = {};
-            FormatHotkeyEvent(record, line, sizeof(line));
-            ClientSendEvent(record.owner, record.owner_generation, line);
-            ++tail;
+            char line[4096] = {};
+            int generation = 0;
+            EnterCriticalSection(&client->queue_lock);
+            if (client->q_count == 0) {
+                LeaveCriticalSection(&client->queue_lock);
+                break;
+            }
+            strncpy_s(line, sizeof(line), client->queue[client->q_head].line, _TRUNCATE);
+            generation = client->queue[client->q_head].generation;
+            client->q_head = (client->q_head + 1) % HOTKEY_EVENT_QUEUE;
+            --client->q_count;
+            LeaveCriticalSection(&client->queue_lock);
+
+            EnterCriticalSection(&client->write_lock);
+            HANDLE pipe = client->pipe;
+            if (!pipe) {
+                LeaveCriticalSection(&client->write_lock);
+                break;
+            }
+            if (generation != InterlockedCompareExchange(&client->generation, 0, 0)) {
+                LeaveCriticalSection(&client->write_lock);
+                continue;   // 上一条连接遗留的数据，丢弃
+            }
+
+            DWORD written = 0;
+            bool ok = true;
+            BOOL issued = WriteFile(pipe, line, static_cast<DWORD>(strlen(line)), &written,
+                                    &client->write_ov);
+            if (!issued && GetLastError() == ERROR_IO_PENDING) {
+                DWORD wait = WaitForSingleObject(client->write_event, 3000);
+                if (wait == WAIT_OBJECT_0) {
+                    DWORD transferred = 0;
+                    ok = GetOverlappedResult(pipe, &client->write_ov, &transferred, FALSE) != FALSE;
+                } else {
+                    ok = false;
+                    Log("event write timeout slot=%d: dropping client\n", slot);
+                }
+            } else if (!issued) {
+                ok = false;
+            }
+
+            if (!ok) {
+                InterlockedExchange(&client->closing, 1);
+                CancelIoEx(pipe, &client->write_ov);
+                CancelIoEx(pipe, &client->read_ov);
+                LeaveCriticalSection(&client->write_lock);
+                break;
+            }
+            LeaveCriticalSection(&client->write_lock);
         }
-        InterlockedExchange(&g_event_tail, tail);
-
-        // 绑定先到、主窗口后到（CSP 启动早期）时补装钩子
-        if (!g_keyboard_hook && BindingCount() > 0) EnsureKeyboardHook();
     }
 }
 
 static void StartEventSystem() {
     if (g_event_system_started) return;
-    g_event_system_started = true;
 
-    g_event_signal = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     InitializeCriticalSection(&g_client_lock);
     InitializeCriticalSection(&g_hook_lock);
+    bool ready = true;
     for (int i = 0; i < EVENT_CLIENT_SLOTS; ++i) {
-        InitializeCriticalSection(&g_event_clients[i].write_lock);
-        g_event_clients[i].slot = i;
-        g_event_clients[i].active = false;
-        g_event_clients[i].pipe = nullptr;
-        g_event_clients[i].generation = 0;
+        EventClient* client = &g_event_clients[i];
+        InitializeCriticalSection(&client->write_lock);
+        InitializeCriticalSection(&client->queue_lock);
+        client->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        client->read_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        client->write_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!client->wake || !client->read_event || !client->write_event) ready = false;
+        ZeroMemory(&client->read_ov, sizeof(client->read_ov));
+        ZeroMemory(&client->write_ov, sizeof(client->write_ov));
+        client->read_ov.hEvent = client->read_event;
+        client->write_ov.hEvent = client->write_event;
+        client->slot = i;
+        client->active = false;
+        client->closing = 0;
+        client->pipe = nullptr;
+        client->generation = 0;
+        client->q_head = 0;
+        client->q_count = 0;
     }
-    if (!g_event_signal) {
-        Log("event signal create failed\n");
+    if (!ready) {
+        // 事件对象都建不出来时直接放弃事件通道：管道不创建，客户端会得到“管道不存在”并自行重试
+        Log("event channel disabled: event creation failed\n");
         return;
+    }
+    g_event_system_started = true;
+
+    for (int i = 0; i < EVENT_CLIENT_SLOTS; ++i) {
+        HANDLE writer = CreateThread(nullptr, 0, EventWriterThread,
+                                     reinterpret_cast<LPVOID>(static_cast<intptr_t>(i)), 0, nullptr);
+        if (writer) CloseHandle(writer);
     }
 
     HANDLE server = CreateThread(nullptr, 0, EventServerThread, nullptr, 0, nullptr);
     if (server) CloseHandle(server);
-    HANDLE broadcast = CreateThread(nullptr, 0, EventBroadcastThread, nullptr, 0, nullptr);
-    if (broadcast) CloseHandle(broadcast);
     Log("event channel listening on %ls\n", EVENT_PIPE_NAME);
 }
 
@@ -1487,6 +1810,7 @@ static DWORD WINAPI StartServers(LPVOID) {
     GetModuleFileNameW(g_instance, module_path, MAX_PATH);
     Log("plugin loaded module=%ls pid=%lu base=%p build-check=%u\n", module_path,
         GetCurrentProcessId(), reinterpret_cast<void*>(g_base), g_supported_build ? 1u : 0u);
+    EnsureUiThread();
     StartEventSystem();
     for (int i = 0; i < PIPE_SERVER_THREADS; ++i) {
         HANDLE worker = CreateThread(nullptr, 0, PipeServer, nullptr, 0, nullptr);
