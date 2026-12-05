@@ -30,6 +30,7 @@ bridge\build\compile_plugin.bat
 
 python bridge\client\csp_main_color_client.py get
 python bridge\client\csp_main_color_client.py get-sub
+python bridge\client\csp_main_color_client.py status
 python bridge\client\csp_main_color_client.py history --limit 20
 python bridge\client\csp_main_color_client.py set 120 80 200
 python bridge\client\csp_main_color_client.py set-sub 30 30 30

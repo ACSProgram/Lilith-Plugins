@@ -45,6 +45,7 @@
 | `{"op":"set","rgb":[r,g,b]}` | `{"ok":true,"rgb":[r,g,b]}`（写后读回值） |
 | `{"op":"set_sub","rgb":[r,g,b]}` | `{"ok":true,"rgb":[r,g,b]}`（写副色；不通知界面，见第 8 节） |
 | `{"op":"history","limit":N}` | `{"ok":true,"colors":[[r,g,b],...],"count":N}`，最新在前，N ≤ 1000 |
+| `{"op":"status"}` | `{"ok":true,"active":0,"main":[r,g,b],"sub":[r,g,b]}`；`active` 0=主色 1=副色；副色不可读时 `sub` 为 `null` |
 | `{"op":"ping"}` | `{"ok":true,"pong":true}` |
 | 非法请求 | `{"ok":false,"error":"invalid request"}` |
 | 版本不匹配 | `{"ok":false,"error":"unsupported CSP build"}` |
@@ -132,12 +133,15 @@ CSP EX 5.1.1.0 x64，客户端全部走持久连接。
 | 6 个客户端混合压测 8 s | 4,080 次请求，0 错误，p50 0.608 ms / p99 8.246 ms / max 11.167 ms |
 | 压测期间 CSP 主窗口 `WM_NULL` 往返 | p50 0.15 ms / max 8.4 ms（界面未卡死） |
 | 撕裂检查（1 写 A/B + 1 读，3 s） | 398 次读，全部等于 A 或 B，0 个中间值 |
+| `status` ↔ `get`/`get_sub` | 一致；界面切到副色后 `active` 由 0 变 1，主/副色值不变 |
+| 100 Hz `status` 5 s | 500 次，0 错误，p50 0.230 ms / p99 1.579 ms |
 | 日志增量 | 全程仅 445 B（只有生命周期行，无失败记录） |
 | 压测后 CSP | Responding=True，488 MB 工作集，69 线程 |
 
 ## 8. 能力边界
 
 - 主色与副色（saver 索引 0/1）可读可写；颜色历史只读，最多 1000 项，最新在前。
+- `status` 只读：返回模型 `+0x70` 的当前选中槽和两个 saver 的值，不改选中状态。
 - 颜色历史是“用过的颜色”记录：桥接写入不会追加历史（实测 `set` 后 `history[0]` 不变），`history[0]` 也不保证等于当前主色。
 - 副色通常不是当前选中槽：写索引 1 只更新 saver，不触发 CSP 的提交通知，界面副色块不会立即刷新（本次未截图核对，按内部函数的通知语义推断）。
 - 只有 8-bit RGB；内部 16-bit，写入按 `b * 0x0101` 复制，读回量化，误差 ±1/255。

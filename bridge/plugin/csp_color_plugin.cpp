@@ -46,6 +46,7 @@ enum Op {
     OP_SET_SUB = 4,
     OP_HISTORY = 5,
     OP_PING = 6,
+    OP_STATUS = 7,
 };
 
 enum Err {
@@ -75,7 +76,10 @@ struct BridgeCall {
     int ok;
     int error;
     int count;
+    int active;
+    int sub_ok;
     uint8_t rgb[3];
+    uint8_t sub_rgb[3];
     uint8_t colors[MAX_HISTORY * 3];
     volatile LONG refs;
     volatile LONG state;
@@ -337,6 +341,18 @@ static uint8_t DecodeChannel(uint32_t word) {
     return static_cast<uint8_t>((value * 255u + 32767u) / 65535u);
 }
 
+// 当前选中的槽：模型 +0x70，0 = 主色，1 = 副色
+static bool ReadActiveIndex(uintptr_t model, uint32_t* active) {
+    __try {
+        uint32_t value = *reinterpret_cast<volatile uint32_t*>(model + 0x70);
+        if (value > 1) return false;
+        *active = value;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // 读取指定索引的 saver（0=主色，1=副色）
 static bool ReadColorIndex(uintptr_t model, uint32_t index, uint8_t* red, uint8_t* green,
                            uint8_t* blue) {
@@ -463,6 +479,30 @@ static void ExecuteCallOnUi(BridgeCall* call) {
     uintptr_t model = ModelSnapshot();
     if (!model || !ValidateModelCand(model)) {
         call->error = ERR_NOT_READY;
+        return;
+    }
+
+    // 状态查询：当前选中槽 + 主/副色值，不改动任何状态
+    if (call->op == OP_STATUS) {
+        uint8_t red = 0, green = 0, blue = 0;
+        uint32_t active = 0;
+        if (!ReadColorIndex(model, 0, &red, &green, &blue) ||
+            !ReadActiveIndex(model, &active)) {
+            call->error = ERR_NOT_READY;
+            return;
+        }
+        call->active = static_cast<int>(active);
+        call->rgb[0] = red;
+        call->rgb[1] = green;
+        call->rgb[2] = blue;
+        call->sub_ok = ReadColorIndex(model, 1, &red, &green, &blue) ? 1 : 0;
+        if (call->sub_ok) {
+            call->sub_rgb[0] = red;
+            call->sub_rgb[1] = green;
+            call->sub_rgb[2] = blue;
+        }
+        call->ok = 1;
+        call->error = ERR_OK;
         return;
     }
 
@@ -745,6 +785,10 @@ static bool ParseRequest(const char* request, int* op, uint8_t* red, uint8_t* gr
         *limit = ParseLimit(request);
         return true;
     }
+    if (strcmp(name, "status") == 0) {
+        *op = OP_STATUS;
+        return true;
+    }
     if (strcmp(name, "set") == 0) {
         *op = OP_SET;
         return ParseRgb(request, red, green, blue);
@@ -754,6 +798,18 @@ static bool ParseRequest(const char* request, int* op, uint8_t* red, uint8_t* gr
         return ParseRgb(request, red, green, blue);
     }
     return false;
+}
+
+static const char* OpName(int op) {
+    switch (op) {
+    case OP_GET: return "get";
+    case OP_GET_SUB: return "get_sub";
+    case OP_SET: return "set";
+    case OP_SET_SUB: return "set_sub";
+    case OP_HISTORY: return "history";
+    case OP_STATUS: return "status";
+    default: return "ping";
+    }
 }
 
 static const char* ErrorText(int error) {
@@ -812,8 +868,7 @@ static void MakeResponse(const char* request, char* response, size_t response_si
     if (!invoked) {
         int error = call->error ? call->error : ERR_UI_UNAVAILABLE;
         sprintf_s(response, response_size, "{\"ok\":false,\"error\":\"%s\"}\n", ErrorText(error));
-        Log("%s failed: %s\n", (op == OP_HISTORY) ? "history" : (op == OP_GET || op == OP_GET_SUB) ? "get" : "set",
-            ErrorText(error));
+        Log("%s failed: %s\n", OpName(op), ErrorText(error));
         ReleaseCall(call);
         return;
     }
@@ -821,8 +876,7 @@ static void MakeResponse(const char* request, char* response, size_t response_si
     if (!call->ok) {
         int error = call->error ? call->error : ERR_NOT_READY;
         sprintf_s(response, response_size, "{\"ok\":false,\"error\":\"%s\"}\n", ErrorText(error));
-        Log("%s failed: %s\n", (op == OP_HISTORY) ? "history" : (op == OP_GET || op == OP_GET_SUB) ? "get" : "set",
-            ErrorText(error));
+        Log("%s failed: %s\n", OpName(op), ErrorText(error));
     } else if (op == OP_HISTORY) {
         size_t used = 0;
         used += static_cast<size_t>(sprintf_s(response + used, response_size - used,
@@ -836,6 +890,21 @@ static void MakeResponse(const char* request, char* response, size_t response_si
         }
         sprintf_s(response + used, response_size - used, "],\"count\":%d}\n", call->count);
         LogSuccess("history -> count=%d\n", call->count);
+    } else if (op == OP_STATUS) {
+        unsigned m0 = call->rgb[0], m1 = call->rgb[1], m2 = call->rgb[2];
+        if (call->sub_ok) {
+            sprintf_s(response, response_size,
+                "{\"ok\":true,\"active\":%d,\"main\":[%u,%u,%u],\"sub\":[%u,%u,%u]}\n",
+                call->active, m0, m1, m2,
+                static_cast<unsigned>(call->sub_rgb[0]),
+                static_cast<unsigned>(call->sub_rgb[1]),
+                static_cast<unsigned>(call->sub_rgb[2]));
+        } else {
+            sprintf_s(response, response_size,
+                "{\"ok\":true,\"active\":%d,\"main\":[%u,%u,%u],\"sub\":null}\n",
+                call->active, m0, m1, m2);
+        }
+        LogSuccess("status -> %s", response);
     } else {
         sprintf_s(response, response_size, "{\"ok\":true,\"rgb\":[%u,%u,%u]}\n",
             static_cast<unsigned>(call->rgb[0]),

@@ -6,6 +6,7 @@ Protocol: one UTF-8 JSON object per line, one JSON reply per line.
     {"op":"set","rgb":[r,g,b]}       -> {"ok":true,"rgb":[r,g,b]}
     {"op":"set_sub","rgb":[r,g,b]}   -> {"ok":true,"rgb":[r,g,b]}
     {"op":"history","limit":N}       -> {"ok":true,"colors":[[r,g,b],...],"count":N}
+    {"op":"status"}                  -> {"ok":true,"active":0/1,"main":[r,g,b],"sub":[r,g,b]|null}
     {"op":"ping"}                    -> {"ok":true,"pong":true}
 """
 import argparse
@@ -95,6 +96,7 @@ def main():
         set_parser.add_argument("blue", type=int)
     history_parser = subparsers.add_parser("history", help="read color history, newest first")
     history_parser.add_argument("--limit", type=int, default=32, help="max entries (1-1000)")
+    subparsers.add_parser("status", help="read the selected slot and both colors")
     args = parser.parse_args()
 
     if args.command == "get":
@@ -105,6 +107,8 @@ def main():
         result = request({"op": "set", "rgb": [args.red, args.green, args.blue]})
     elif args.command == "set-sub":
         result = request({"op": "set_sub", "rgb": [args.red, args.green, args.blue]})
+    elif args.command == "status":
+        result = request({"op": "status"})
     else:
         result = request({"op": "history", "limit": args.limit})
     print(json.dumps(result, ensure_ascii=False))
