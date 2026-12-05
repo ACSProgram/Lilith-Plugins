@@ -22,7 +22,7 @@
 | --- | --- |
 | `hook/` | 硬件断点/槽 hook 探针：`main_color_setter_probe_v3.cpp`（确认主色 setter 现场）、`main_color_input_capture_probe.cpp`（捕获 type 1 输入）、`main_color_route_capture_probe.cpp`（调用路径）、`clear_hw_breakpoints.cpp`（清理断点） |
 | `readwrite/` | 读写往返验证：`main_color_read_probe.cpp`、`main_color_type1_roundtrip_probe.cpp`、`main_color_roundtrip_probe.cpp`（type 4 弯路，作反例） |
-| `plugin_folder/` | 目录插件实验：带版本资源和 `TriglavPluginCall` 导出的只读 DLL，以及它的加载日志（能过校验，但宿主启动时崩溃） |
+| `plugin_folder/` | 目录插件早期实验（v1–v3）：带版本资源和 `TriglavPluginCall` 导出的只读 DLL 及其日志。当时认为必须转发给正版插件；最终结论是导出返回失败即可，实现见 `bridge/plugin/` |
 
 探针源码里的日志路径写的是当时的 `probes\...`，作为实验记录保留，不保证可直接重编译运行。
 

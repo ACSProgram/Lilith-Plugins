@@ -4,6 +4,12 @@ bridge/build/*.obj
 bridge/build/*.exp
 bridge/build/*.lib
 bridge/build/*.log
+bridge/build/**/*.dll
+bridge/build/**/*.obj
+bridge/build/**/*.exp
+bridge/build/**/*.lib
+bridge/build/**/*.res
+bridge/build/**/*.log
 
 # 运行/调试产物
 *.pdb
