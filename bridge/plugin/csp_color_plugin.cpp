@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <shlobj.h>
+#include <cwchar>
 #pragma comment(lib, "shell32.lib")
 
 static const wchar_t* PIPE_NAME = L"\\\\.\\pipe\\CSPMainColorBridgeV4";
@@ -26,6 +27,7 @@ static uintptr_t g_image_end;
 static uintptr_t g_model;
 static HINSTANCE g_instance;
 static bool g_supported_build;
+static bool g_refuse_init = false;
 static FILE* g_log;
 static CRITICAL_SECTION g_model_lock;
 static CRITICAL_SECTION g_log_lock;
@@ -325,24 +327,44 @@ static DWORD WINAPI StartServers(LPVOID) {
 }
 
 // 与正版插件同签名：RCX=&status, RDX=&instance, R8D=command, R9=host services
-// 0x101=创建实例（我们拒绝，CSP 跳过注册但保留已加载的 DLL）
+// 0x101=创建实例：正版插件在这里向宿主上报接口版本，失败时写 *status=-1，
+//       CSP 收到 -1 就弹“只有 PAINT 的最新版才能使用下列文件名的插件”。
+//       我们默认按“成功”返回（分配一个不透明实例），避免该提示；
+//       旁边放 CSPColorBridge.refuse_init 文件可退回旧的“拒绝初始化”行为（应急）。
 // 0x102=销毁实例
 extern "C" __declspec(dllexport) int TriglavPluginCall(int* status, void** instance,
                                                       unsigned int command, void* host) {
-    // 只在最前面几次记录，避免宿主反复调用时产生额外 I/O
     static volatile LONG calls = 0;
     LONG n = InterlockedIncrement(&calls);
-    if (n <= 2) {
+    if (n <= 50) {
         Log("TriglavPluginCall #%ld cmd=0x%X status=%p instance=%p host=%p\n", n, command,
             reinterpret_cast<void*>(status), reinterpret_cast<void*>(instance), host);
     }
-    if (command == 0x102) {
+    if (command == 0x101) {
+        if (g_refuse_init) {
+            if (status) *status = -1;
+            if (instance) *instance = nullptr;
+            return 0;
+        }
+        void* state = calloc(1, 0x40);
+        if (!state) {
+            if (status) *status = -1;
+            if (instance) *instance = nullptr;
+            return 0;
+        }
+        if (instance) *instance = state;
         if (status) *status = 0;
-        if (instance) *instance = nullptr;
+        Log("init accepted, instance=%p\n", state);
         return 0;
     }
-    if (status) *status = -1;
-    if (instance) *instance = nullptr;
+    if (command == 0x102) {
+        if (instance && *instance) free(*instance);
+        if (instance) *instance = nullptr;
+        if (status) *status = 0;
+        return 0;
+    }
+    // 其余命令（0x201 注册滤镜等）：不注册任何滤镜，按成功返回
+    if (status) *status = 0;
     return 0;
 }
 
@@ -350,6 +372,17 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
         g_instance = instance;
+        {
+            // 应急开关：插件目录里放 CSPColorBridge.refuse_init 即退回旧的“拒绝初始化”行为
+            wchar_t path[MAX_PATH] = {};
+            if (GetModuleFileNameW(instance, path, MAX_PATH)) {
+                wchar_t* slash = wcsrchr(path, L'\\');
+                if (slash) {
+                    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"CSPColorBridge.refuse_init");
+                    g_refuse_init = GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+                }
+            }
+        }
         InitializeCriticalSection(&g_model_lock);
         InitializeCriticalSection(&g_log_lock);
         g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));

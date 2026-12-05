@@ -64,8 +64,8 @@ python research\tools\inject.py bridge\build\csp_main_color_bridge.dll
 ## 5. 插件形态的关键点
 
 - **过校验**：`PlugIn\PAINT` 下的 DLL 在 CSP 启动时全部加载。校验只看版本资源（5.1.2.0 / CELSYS）；没有版本资源会被拒绝。
-- **不注册滤镜**：CSP 启动时会调用导出 `TriglavPluginCall(int* status, void** instance, uint32_t command, void* host)`（命令 `0x101` 创建实例）。我们直接把 `*status` 置 -1 返回，CSP 判定插件不可用而跳过注册，因此滤镜列表里不会多出项目，DLL 保持加载。
-- **启动提示框**：每次启动会弹一次“只有 PAINT 的最新版才能使用下列文件名的插件…'CSPColorBridge.dll'”。点“确定”后 CSP 正常启动，插件照常工作，不阻塞。原因判断为“未知插件文件名”触发的提示，尚未定位到具体判据。
+- **按成功初始化**：`TriglavPluginCall(int* status, void** instance, uint32_t command, void* host)` 的 `0x101`（创建实例）写 `*instance` 为一块 0x40 字节不透明实例、`*status = 0`，不注册任何滤镜；`0x102` 释放；其余命令（含 `0x201` 滤镜注册）按成功返回、不做任何事。滤镜列表不会多出项目。
+- **启动提示框（已解决）**：正版插件在 `0x101` 里先向宿主查询接口版本，版本不满足就写 `*status = -1`；CSP 对 `-1` 统一走“插件不适用于当前 PAINT”分支，弹“只有 PAINT 的最新版才能使用下列文件名的插件”。我们之前为跳过注册一直返回 `-1`，所以每次启动必弹；改成成功初始化后提示消失（2026-12-05 实机验证）。插件目录里放空文件 `CSPColorBridge.refuse_init` 可退回 `-1` 的旧行为。
 - **防止卸载**：`GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN)` 把自身钉在进程里，避免宿主释放插件时管道线程代码被卸载。
 - **日志**：`%LOCALAPPDATA%\CSPColorBridge\csp_color_plugin.log`，不在安装目录写任何东西。
 
@@ -94,7 +94,7 @@ python research\tools\inject.py bridge\build\csp_main_color_bridge.dll
 
 | 项 | 结果 |
 | --- | --- |
-| 启动提示框 | 出现一次，点确定后正常启动 |
+| 启动提示框 | 已修复：按成功初始化返回，提示不再出现（2026-12-05 实机验证） |
 | 加载 | 日志确认模块路径为 `...\PlugIn\PAINT\CSPColorBridge.dll` |
 | `ping` / `get` / `set` | 全部成功，读回 `(126,100,107)` 与界面一致 |
 | 空载 CPU（5 秒采样） | 0.000 s |
@@ -106,7 +106,7 @@ python research\tools\inject.py bridge\build\csp_main_color_bridge.dll
 - 只有**主色**（索引 0）；子色在同一数组索引 1，未暴露。
 - 只有 8-bit RGB；内部 16-bit，写入按 `b * 0x0101` 复制，读回量化，误差 ±1/255。
 - 只支持 5.1.1.0 x64；版本不符时拒绝调用。
-- 插件形态会每次启动弹一次提示框；注入形态需要每次重启后重新注入。
+- 插件形态已按成功初始化返回，启动不再弹提示框；注入形态需要每次重启后重新注入。
 - 无鉴权：本机任何能打开该管道的进程都能改色。
 - 内部提交函数在我们的线程执行，不是 CSP UI 线程。读是纯读；写实测稳定，但属于跨线程调用内部状态，存在理论上的竞争风险。
 
@@ -116,7 +116,7 @@ python research\tools\inject.py bridge\build\csp_main_color_bridge.dll
 | --- | --- | --- |
 | 启动加载 | 自动 | 手动 |
 | 需要动安装目录 | 是（用户放置） | 否 |
-| 每次启动提示框 | 有（可点确定） | 无 |
+| 每次启动提示框 | 无（成功初始化，2026-12-05 验证） | 无 |
 | 改代码后验证 | 需重启 CSP | 直接注入 |
 | 稳定性 | 已验证可用 | 已验证可用 |
 

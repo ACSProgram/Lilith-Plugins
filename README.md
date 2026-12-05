@@ -32,7 +32,7 @@ python bridge\client\csp_main_color_client.py get
 python bridge\client\csp_main_color_client.py set 120 80 200
 ```
 
-启动时会弹一次"只有 PAINT 的最新版才能使用下列文件名的插件"提示，点确定即可，CSP 正常启动、插件正常工作。
+插件会按“成功初始化”返回（不注册任何滤镜），CSP 启动时不再弹插件提示框（2026-12-05 验证）。
 
 开发调试用注入形态，改代码不必重启 CSP：
 

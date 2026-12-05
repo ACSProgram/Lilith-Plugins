@@ -13,6 +13,8 @@
 | `scan_generic.py` | 多编码三值搜索（已证无效，保留作反例/工具） |
 | `graph_scan.py` | 对象图 BFS + 值搜索 |
 | `list_rtti.py` | 列出模块内 RTTI 类名 |
+| `dump_version_resource.py` | 解析 PE 的 `VS_VERSIONINFO`：固定信息、所有翻译块、字符串键值（排查插件版本资源差异用） |
+| `list_pe_resources.py` | 列出 PE 资源目录（类型/名称/语言/大小），用于对比正版插件与自建 DLL 的资源差异 |
 
 工具默认连当前运行的 `CLIPStudioPaint.exe`。绝对地址只对当时 PID 有效，重启后必须重新定位。
 
