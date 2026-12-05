@@ -1,8 +1,11 @@
-"""Read or set the CSP main color through the injected named-pipe bridge.
+"""Read or set the CSP main/sub color and read the color history through the bridge.
 
 Protocol: one UTF-8 JSON object per line, one JSON reply per line.
     {"op":"get"}                     -> {"ok":true,"rgb":[r,g,b]}
+    {"op":"get_sub"}                 -> {"ok":true,"rgb":[r,g,b]}
     {"op":"set","rgb":[r,g,b]}       -> {"ok":true,"rgb":[r,g,b]}
+    {"op":"set_sub","rgb":[r,g,b]}   -> {"ok":true,"rgb":[r,g,b]}
+    {"op":"history","limit":N}       -> {"ok":true,"colors":[[r,g,b],...],"count":N}
     {"op":"ping"}                    -> {"ok":true,"pong":true}
 """
 import argparse
@@ -83,16 +86,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("get", help="read the current main color")
-    set_parser = subparsers.add_parser("set", help="set the main color from RGB bytes")
-    set_parser.add_argument("red", type=int)
-    set_parser.add_argument("green", type=int)
-    set_parser.add_argument("blue", type=int)
+    subparsers.add_parser("get-sub", help="read the current sub color")
+    for name, help_text in (("set", "set the main color from RGB bytes"),
+                            ("set-sub", "set the sub color from RGB bytes")):
+        set_parser = subparsers.add_parser(name, help=help_text)
+        set_parser.add_argument("red", type=int)
+        set_parser.add_argument("green", type=int)
+        set_parser.add_argument("blue", type=int)
+    history_parser = subparsers.add_parser("history", help="read color history, newest first")
+    history_parser.add_argument("--limit", type=int, default=32, help="max entries (1-1000)")
     args = parser.parse_args()
 
     if args.command == "get":
         result = request({"op": "get"})
-    else:
+    elif args.command == "get-sub":
+        result = request({"op": "get_sub"})
+    elif args.command == "set":
         result = request({"op": "set", "rgb": [args.red, args.green, args.blue]})
+    elif args.command == "set-sub":
+        result = request({"op": "set_sub", "rgb": [args.red, args.green, args.blue]})
+    else:
+        result = request({"op": "history", "limit": args.limit})
     print(json.dumps(result, ensure_ascii=False))
     if not result.get("ok"):
         raise SystemExit(1)
