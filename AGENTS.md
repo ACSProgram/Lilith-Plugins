@@ -29,8 +29,13 @@
 
 - 提交时机：一个完整的改进（代码 + 文档同步）完成并验证通过后提交一次；同主题改动合成一个 commit。
 - 不提交半成品，不把不相关主题塞进同一个 commit，不让未提交改动无限堆积；构建产物不混入。
-- 信息格式 `type(scope): 摘要`；type 取 `feat|fix|refactor|docs|chore|test`，scope 取插件名 `ben3|bridge|grade|lut` 或 `repo|docs|build`。正文写改了什么、为什么、怎么验证，不超过 5 行。
-- 提交标题和正文沿用最近相关提交的写法，不另造格式；执行 commit、amend 或其他历史改写前，必须取得用户明确授权。
+- 信息格式 `type(scope): 摘要`；type 取 `feat|fix|refactor|docs|chore|test`，scope 取插件名 `ben3|bridge|grade|lut` 或 `repo|docs|build`。
+- scope 判定：插件专属改动写插件名（Ben3Cutout 用 `ben3`），顶层共享文档与跨插件改动写 `repo`，纯文档层写 `docs`，构建脚本整理写 `build`；不写 `plugin`、`research` 这类目录名。
+- 摘要与正文一律中文，整句英文的提交视为不合格，改写成中文再入库。
+- 正文：摘要空一行后以 `- ` 列要点（改了什么、为什么），有验证时最后一行写 `验证：结论或数据`；含验证行不超过 5 行。
+- 要点一条一行写完，不按列宽硬换行，不残留字面 `\n`。
+- 执行 commit、amend 或其他历史改写前，必须取得用户明确授权。
+- 不打 tag：除非用户明确要求，否则不创建、不推送任何 tag，仓库里也不保留历史 tag。
 
 ## 4. 文档分层
 
