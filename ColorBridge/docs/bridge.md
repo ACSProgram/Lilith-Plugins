@@ -109,63 +109,9 @@ python research\tools\inject.py bridge\build\csp_main_color_bridge.dll
 - 主窗口只用于定位 UI 线程号（编辑门控同源），插件不改它的任何状态。
 - 内部函数调用包在 SEH 里，异常只让本次请求失败。
 
-## 7. 实测
+## 7. 实测摘要
 
-注入形态，CSP PID 30184：
-
-| 项 | 结果 |
-| --- | --- |
-| 注入脚本耗时（含 Python 启动） | ≈ 250 ms |
-| 注入到可服务（含模型扫描） | ≈ 530 ms |
-| `ping` 持久连接 | p50 0.023 ms / p95 0.042 ms |
-| `get` 持久连接 | p50 0.026 ms / p95 0.040 ms |
-| `set` 同色写回，持久连接 | p50 0.030 ms / p95 0.055 ms |
-| 每次新建连接的 `get` | p50 0.098 ms / p95 0.136 ms |
-
-插件形态，CSP PID 27156（重启后从 `PlugIn\PAINT` 加载）：
-
-| 项 | 结果 |
-| --- | --- |
-| 启动提示框 | 已修复：按成功初始化返回，提示不再出现（2026-12-05 实机验证） |
-| 加载 | 日志确认模块路径为 `...\PlugIn\PAINT\CSPColorBridge.dll` |
-| `ping` / `get` / `set` | 全部成功，读回 `(126,100,107)` 与界面一致 |
-| 空载 CPU（5 秒采样） | 0.000 s |
-
-主色写现在同步在 UI 线程执行：同色写不触发刷新，约 0.17 ms；真实变色要等 CSP 提交并重绘，单次 1.6–11.8 ms（取决于当时 UI 是否正在忙）。
-
-### 2026-12-05 v6 实测（插件形态，PID 36076，DLL 167,424 B / SHA256 `B0C8DE45…E02A61`）
-
-CSP EX 5.1.1.0 x64，客户端全部走持久连接。
-
-| 项 | 结果 |
-| --- | --- |
-| 主色 `get` / `set` 往返 | 一致，读回与写入逐字节相同 |
-| 副色 `get_sub` / `set_sub` 往返 | 一致，索引 1 写入后立即读回正确 |
-| `history` 1000 项 | count=1000，15,019 B，16.6 ms（客户端逐字节读是主要开销） |
-| 100 Hz 交替 `get`/`get_sub` 10 s | 1000 次，0 错误，p50 0.168 ms / p99 0.473 ms / max 0.689 ms |
-| 100 Hz `set_sub` 变色 10 s | 1000 次，0 错误，p50 0.176 ms / p99 0.601 ms / max 1.892 ms |
-| 100 Hz `set` 同色 3 s | 300 次，0 错误，p50 0.174 ms / p99 0.368 ms |
-| 100 Hz `set` 变色 3 s | 300 次，0 错误，p50 1.599 ms / p99 7.548 ms / max 8.503 ms；另一轮 UI 同时在忙时 p50 11.8 ms / max 31.8 ms |
-| 6 个客户端混合压测 8 s | 4,080 次请求，0 错误，p50 0.608 ms / p99 8.246 ms / max 11.167 ms |
-| 压测期间 CSP 主窗口 `WM_NULL` 往返 | p50 0.15 ms / max 8.4 ms（界面未卡死） |
-| 撕裂检查（1 写 A/B + 1 读，3 s） | 398 次读，全部等于 A 或 B，0 个中间值 |
-| `status` ↔ `get`/`get_sub` | 一致；界面切到副色后 `active` 由 0 变 1，主/副色值不变 |
-| 100 Hz `status` 5 s | 500 次，0 错误，p50 0.230 ms / p99 1.579 ms |
-| 日志增量 | 全程仅 445 B（只有生命周期行，无失败记录） |
-| 压测后 CSP | Responding=True，488 MB 工作集，69 线程 |
-
-### 2026-12-06 v10 实测（插件形态，PID 17908，DLL 185,856 B）
-
-| 项 | 结果 |
-| --- | --- |
-| 启动期挂载 | owner 线程探针失败（CSP 启动早期不抽消息），首个 `get` 触发挂载成功，`candidate 1/1` |
-| `ping` | 0.05 ms，`{"ok":true,"pong":true}` |
-| `get` / `get_sub` / `status` | `(206,202,169)` / `(160,115,124)` / active=0，与界面一致 |
-| `set` 同色、`set` 变色 200,100,50 后恢复、`set_sub` 同色 | 全部 ok，写后读回一致 |
-| `history` | 32 项，正常 |
-| 200 次连续 `get`（同一连接） | p50 0.05 ms / p90 0.06 ms / p99 0.17 ms / max 0.29 ms |
-| 事件客户端 connect → `bind F9` → disconnect 后 `get`/`set` | 正常，全程没有新的 `ui message hook attached`（钩子未被撤） |
-| 压测后 CSP | Responding=True，490 MB 工作集，无新 dump，事件日志无新 `0xC00000FD` |
+插件形态已在 5.1.1.0 上实机验证读写往返、事件通道和稳定性；分版本的实测表与过程记录见 `docs/archive/bridge-tests-and-incidents.md`。
 
 ## 8. 能力边界
 
@@ -250,79 +196,9 @@ CSP EX 5.1.1.0 x64，客户端全部走持久连接。
 - 事件通道无鉴权，本机任何进程都能连。
 - 早期版本用同步阻塞写推送，一个停止读取的客户端会拖死整个投递线程；现已改为重叠写 + 每客户端队列，这个坑不要再回退。
 
-状态：2026-12-05 已实机验证——事件投递、`Ctrl+S` 不误触、多客户端隔离（含不读客户端被杀后另一客户端继续收事件）、编辑态门控与退出后释放均正常。`hotkey_parse` 单测通过，客户端读写路径用本地模拟管道跑通。未覆盖：3 秒超时断开分支（需要写满 64KB 管道才能触发）。
+状态：事件投递、快捷键不误触、多客户端隔离、编辑态门控均已实机验证；未覆盖 3 秒超时断开分支（需要写满 64KB 管道才能触发）。验证记录见 `docs/archive/bridge-tests-and-incidents.md`。
 
-## 11. 事故记录：编组入口的三次故障（2026-12-06）
+## 11. 历史故障（已归档）
 
-**症状**：插件在实际使用中把 CSP 崩掉。Windows 事件日志里 2026-12-05 22:08 至 2026-12-06 00:09 共 11 次 `CLIPStudioPaint.exe 5.1.1.0` 崩溃，异常码 10 次 `0xC00000FD`（栈溢出）、1 次 `0xC000041D`（用户态回调里抛出致命异常，是同一个溢出的另一种上报），出错模块在 `USER32.dll`、`ntdll.dll`、`COMCTL32.dll` 之间跳，偏移各不相同——那是“栈耗尽时正好执行到哪”的差别，不是三个 bug。
+编组入口的三次故障（WndProc 子类化栈溢出、钩子随安装线程退出、重挂落到一次性线程）的过程与 dump 证据见 `docs/archive/bridge-tests-and-incidents.md`；结论已并入第 5、6 节。
 
-**证据**（`%LOCALAPPDATA%\CrashDumps` 的 10 个 dump + `research/tools/analyze_crash_dump.py`）：
-
-- 触发线程都是 CSP 的 UI 线程（也就是编组目标线程），`RSP` 距栈顶只剩几十字节，栈 1 MB 全部用满。
-- 栈上是严格周期性的 3 帧循环，周期 `0x1A0` 字节，重复约 2400 层：
-
-  ```
-  CSPColorBridge MainWndProcThunk（旧版的 WndProc 过程）
-    → user32 CallWindowProcW
-      → comctl32 _SubclassWndProc        (comctl32+0x2CC00)
-        → comctl32 _DoDefSubclassProc    (comctl32+0x2CED8)
-          → 间接调用到的“下一跳过程”就是 CSPColorBridge 的 thunk 本身
-  ```
-
-- dump 里 `g_main_orig_proc` 的值是 `comctl32.dll+0x2CC00`（`_SubclassWndProc`，comctl32 的导出 `DefSubclassProc` 在 `0x2CD80`，它就在前面的内部派发器）。说明动手时 CSP 主窗口的 `GWLP_WNDPROC` 已由 comctl32 子类化链接管。
-- 各构建的 thunk 入口/返回地址不同（`0x34E0`/`0x3520`/`0x3570`/`0x35B0`/`0x3660` 等），但循环结构完全一致，说明从“UI 线程编组”上线起就存在，不是某次改动引入的偶发问题。
-
-**机制**：用 `SetWindowLongPtrW(GWLP_WNDPROC)` 把主窗口过程换成插件 thunk 后，comctl32 的子类链把“当时的 `GWLP_WNDPROC`”记成了链的终点，于是 `_SubclassWndProc → 链上各项 → 插件 thunk → CallWindowProc(_SubclassWndProc) → …` 自我递归，任何一条消息都会爆栈。插件先加载时能正常 `get`/`set`（日志里此前的会话都正常），一旦 CSP 运行期在同一个窗口上再挂一次子类就必然崩，所以表现为“用着用着崩、重启后还会再崩”。comctl32 的子类链本来就不允许被裸 `SetWindowLongPtr` 加塞。
-
-**修复（v8）**：编组入口改为装在该 UI 线程上的 `WH_GETMESSAGE` 钩子，由 `GetMessage`/`PeekMessage` 触发执行；主窗口只用来定位线程号，不改它的任何状态。调用块改为自带事件对象 + 锁内引用计数，超时后仍在执行的调用由钩子一侧收尾。协议、错误码、客户端都不变。
-
-**第二次故障：钩子随安装线程退出被系统撤掉（v9）**
-
-换成钩子后崩是没了，但实机上新会话里 53 次请求全部 `ui thread busy`，而旧构建的 35 个会话失败数为 0。日志里 `ui message hook attached` 只出现一次，之后全是 500 ms 超时。
-
-根因：`SetWindowsHookEx` 的钩子归**调用它的那个线程**所有，该线程一退出系统就撤掉钩子，之后永不触发。v8 里首次挂载发生在 `StartServers` 线程上，它创完管道线程就返回退出；后续请求的 `EnsureUiThread()` 看到 `g_ui_hook` 非空、窗口与线程号都对，判定“已挂好”不再重装，于是每次都超时。
-
-对照实验（钩子过程放在宿主 `LoadLibrary` 的 DLL 里，避开采样偏差）：工作线程装钩子、随后立刻退出 → 命中 0 次；同一线程装完继续存活 → 命中 3 次；由主线程给主线程装 → 命中 3 次。
-
-修复：新增长驻线程 `UiHookOwnerThread` 专门负责早期挂载；`StartServers` 不再自己装钩子。
-
-**第三次故障：重挂落到一次性线程上（v10）**
-
-v9 上线后实机日志（pid 22080）暴露了同一根因的第二个出口：启动期挂载自检超时失败（当时 CSP 还没进消息循环），随后事件客户端连上发 `bind`，这条路径 `AddBinding → EnsureKeyboardHook → InstallEditGateBreakpoints → EnsureUiThread` 跑在**事件连接线程**上，于是钩子被装在一条一次性线程上；日志顺序正是 `event client connected → ui message hook attached → edit gate installed → event client disconnected`。客户端一断开，线程退出，钩子被系统撤掉，之后所有请求都会走 500 ms 超时、3 次后才标 stale 重挂——原故障原样复现。
-
-修复：挂载/重挂**只允许**在 `UiHookOwnerThread` 上发生。其它线程调 `EnsureUiThread()` 时，能用就复用，不能用就 `SetEvent(g_ui_attach_wake)` 让 owner 线程去装，并靠 `g_ui_attach_gen` 等它出结果（上限 2 s，成功失败都推进一代）；`AttachUiHook()` 里还有“当前线程不是 owner 就拒绝”的断言，从代码结构上排除“装到一次性线程”的可能。
-
-同轮还改了三处：
-
-- 挂载自检改两轮（60 ms → 等 200 ms → 300 ms），避免启动期假阴性；owner 线程启动时另带 4 轮递增间隔重试，不再依赖“第一个请求”补救。
-- 线程钩子的 `hMod` 参数按文档传 `NULL`（钩子过程在本进程内，传模块句柄是未定义用法）；低层键盘钩子仍传 `g_instance`。
-- 候选枚举跳过最小化窗口（坐标 -32000 会污染面积排序）；每次挂载重置诊断计数，重挂后仍能看到 `hook entry`。
-
-本地端到端自测（同上，非 CSP）：同一份源码打三处补丁，宿主在 `LoadLibrary` 期间不抽消息（复现启动期 UI 线程未进消息循环）。结果 3 次 `status` 依次 18/14/16 ms 返回，`hook entry` 在每次挂载后从 #1 重新计数，`ui execute` 都在宿主 UI 线程；`WaitMs=60` 再跑一遍同样通过，没有出现 `ui attach refused`。
-
-**实机验证（2026-12-06 11:23 起，CSP 5.1.1.0 pid 17908，DLL 185856 字节）**
-
-- 启动期：owner 线程 4 轮递增重试里只有两次真正探测（另外两次被冷静期挡掉，等于空转），两次都对 tid 26224 探针超时——CSP 启动早期有十几秒不抽消息。首个 `get` 触发挂载成功（`candidate 1/1`），而且这次请求就在探针消息里执行完（`ui execute #1 op=1` 行早于 `attached` 行），首请求没有额外等待。
-- 读写往返：`get` 206/202/169、`get_sub` 160/115/124、`status`（active=0，主/副色一致）、`set` 同色回写、`set` 异色 200/100/50 再恢复原色、`set_sub` 同色回写、`history` 32 条，全部 `ok`，写后读回值一致。`ping` 走裸管道 0.05 ms 返回 `{"ok":true,"pong":true}`。
-- 事件通道：客户端 connect → `bind F9` → disconnect，全程没有新的 `ui message hook attached`（复用了已挂好的钩子，说明不会再装到一次性线程上）；断开后 `get`/`set` 继续正常——这正是“第三次故障”的原始复现场景。
-- 性能：同一连接连发 200 次 `get`，p50 0.05 ms、p90 0.06 ms、p99 0.17 ms、max 0.29 ms。
-- 稳定性：CSP `Responding=True`（内存 490 MB、CPU 6.6 s）；`%LOCALAPPDATA%\CrashDumps` 无新 dump；事件日志 11:00 之后没有新的 `0xC00000FD`。
-
-**复查方法**：新 dump 用 `python research/tools/analyze_crash_dump.py <dump>` 看异常码和栈上的周期性帧；正常的话栈上不会再出现插件过程 + `comctl32! _SubclassWndProc` 的循环。日志侧看 `==== log open pid=` 之后是否出现 `ui message hook attached`，以及客户端断开后是否还有 `ui execute`/`get` 成功；出现 `ui attach refused` 说明有线程绕过了 owner。再看一遍事件客户端断开前后的 `get`/`set` 和 200 次连发的分位数。
-
-**本节涉及的日志行**（`%LOCALAPPDATA%\CSPColorBridge\csp_color_plugin.log`）：
-
-| 行 | 含义 |
-| --- | --- |
-| `plugin loaded module=… pid=…` | 每次模块加载一行。同一 pid 出现多行，说明进程里装了两个副本（注入调试时会发生） |
-| `ui message hook attached hwnd=… tid=… (candidate i/n)` | owner 线程挂载成功；`i/n` 是第几个候选通过自检，`1/1` 表示只找到一个候选 |
-| `hook probe timeout …` / `… attach failed: no pumping ui thread in N candidates` | 自检两轮都没收到消息，随后进入 1.5 s 冷静期 |
-| `hook entry #n msg=… pending=…` | 每次挂载只记前 3 条：证明钩子确实挂到了那条正在抽消息的线程上 |
-| `ui execute #n op=…` | 每次挂载只记前 6 条：证明调用是在 UI 线程上执行的 |
-| `timeout op=… state=… pending=… hook_seen=…` | 500 ms 没接；连续 3 次后另有一行 `ui thread unresponsive, re-attach scheduled` |
-| `ui attach refused: tid=… is not owner` | 有线程想绕过 owner 自己装钩子（设计上不该出现，出现即代码被改坏） |
-| `edit gate: ui thread hook unavailable, falling back…` | 编辑门控拿不到编组线程，退化成重新枚举窗口（门控可能装到别的线程上） |
-
-**代码整理（2026-12-06 同日，不改变行为）**：窗口枚举原本有两份（`FindMainWindow` 与候选收集各一套 `EnumWindows` 回调），合并为 `CollectUiCandidates` 一份，`FindMainWindow` 退化为“取面积最大的候选”；请求方等 owner 的等待从“按 `Sleep(5)` 次数累加”改成按挂钟截止时间，原先 `Sleep` 的实际精度约 15 ms 会把 2 s 拖成数秒；去掉 owner 线程里 `volatile bool stay = true` 的假循环条件。整理后 `/W4` 编译无警告。
-
-注入复验（11:35，新构建 186,368 字节，作为第二个副本注入 pid 17908）：日志依次为 `plugin loaded module=F:\…\tidy-check.dll` → `hook entry #1…#3` → `ui message hook attached hwnd=0x70624 tid=26224 (candidate 1/1)` → `model located` → `ui execute #1…#6 op=7 thread=26224`，8 条并发连接的 `get` 全部 `ok`，CSP `Responding=True`（492 MB、78 线程）、无新 dump。当时用户正在作画（主色在测试期间从 206,202,169 变到 100,134,89），所以只做了读，没做写色测试；写路径本次未改动。注入的副本被 PIN 在进程里，要到下次重启 CSP 才消失——插件形态的最终确认仍按第 4 节把 DLL 放进 `PlugIn\PAINT` 后重启。

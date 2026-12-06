@@ -1,6 +1,6 @@
 # CSP 逆向经验
 
-通用方法层。目标宿主锁定 CLIP STUDIO PAINT EX 5.1.1.0 x64；具体 RVA、字段偏移和排除清单按版本放在各插件自己的 `docs/`（例如 `ColorBridge/docs/reverse-engineering.md`）。
+只收录本仓库四个插件在 5.1.1.0 上亲自验证过的做法；未在本项目验证的通用说法不写。目标宿主锁定 CLIP STUDIO PAINT EX 5.1.1.0 x64；具体 RVA、字段偏移和排除清单按版本放在各插件自己的 `docs/`（例如 `ColorBridge/docs/reverse-engineering.md`）。
 
 ## 1. 原则
 

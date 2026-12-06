@@ -1,6 +1,6 @@
 # CSP FilterPlugIn 开发经验
 
-面向 CLIP STUDIO PAINT EX 5.1.1.0 x64（host version 6）。只写本仓库已验证的事实；具体插件的构建命令和参数见各插件 `README.md`。
+面向 CLIP STUDIO PAINT EX 5.1.1.0 x64（host version 6）。只写本仓库四个插件验证过的事实，具体插件的构建命令和参数见各插件 `README.md`。
 
 ## 1. 插件加载机制
 
