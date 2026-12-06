@@ -1,0 +1,15 @@
+{
+  "host": "127.0.0.1",
+  "port": 10033,
+  "modelPath": "F:/Programs/Lilith Server/tests/resources/models/BEN3/ben3_fp32_opt.onnx",
+  "modelPathBase": "server",
+  "modelBaseDir": "",
+  "autoLoad": true,
+  "timeoutMs": 20000,
+  "loadTimeoutMs": 120000,
+  "maxSide": 1024,
+  "maxPixels": 150000000,
+  "feather": 0,
+  "idleUnloadMs": 600000,
+  "logPath": ""
+}
