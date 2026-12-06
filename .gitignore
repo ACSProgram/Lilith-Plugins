@@ -2,6 +2,10 @@
 /build/*
 !/build/compile.bat
 !/build/compile_test.bat
+!/build/compile_bundled.bat
+
+# 打包产物（体积大，不进仓库）
+/dist/
 
 # 测试产物
 /mock_input.bmp

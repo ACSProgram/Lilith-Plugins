@@ -8,11 +8,14 @@ CSP 滤镜插件：把当前栅格图层做 BEN3 抠图，输出**黑白图**—
 
 ## 目录
 
-- `plugin/` 插件源码、资源、配置样例
+- `plugin/` 外部服务版源码、资源、配置样例
+- `bundled/` 打包版源码（自带服务进程管理，无 JSON）
 - `sdk/TriglavPlugInSDK/` 官方 CELSYS FilterPlugIn SDK 头文件（仅用于编译）
-- `build/compile.bat` 编译插件
+- `build/compile.bat` 编译外部服务版
+- `build/compile_bundled.bat` 编译打包版
 - `build/compile_test.bat` 编译独立自测程序
 - `test/` 自测程序和本地 mock 服务
+- `dist/` 打包版的 DLL、服务、模型（体积大，不进 Git）
 
 ## 编译
 
@@ -39,6 +42,26 @@ build\plugin\Ben3Cutout.json
 3. 启动 CSP，菜单里应出现 `滤镜 → Lilith → BEN3 抠图`。
 
 > 我不直接写 CSP 安装目录，DLL 由你自己放。
+
+## 打包版（自带服务与模型）
+
+除了上面的外部服务版，另有一个独立的打包版，适合把整套东西放进 `PlugIn\PAINT` 随 CSP 一起分发：
+
+```text
+PlugIn\PAINT\
+  Ben3CutoutBundled.dll
+  OnnxRuntimeEngine\
+  model\ben3_fp32_opt.onnx
+```
+
+- 不需要 `Ben3Cutout.json`。
+- 第一次执行滤镜时，DLL 自己启动 `OnnxRuntimeEngine`，端口自动从 `18767–18820` 里挑空闲的，再回退到系统临时端口。
+- 模型固定从 DLL 同目录的 `model\ben3_fp32_opt.onnx` 加载。
+- CSP 正常退出时直接停掉这个服务进程；插件崩溃或 CSP 被强杀时，Job 对象会一起杀掉子进程，避免孤儿服务。
+- 打包版滤镜名是 `BEN3 抠图（打包版）`，模块 ID 和 DLL 名都与外部版不同，可以并存，互不覆盖。
+- 编译：`build\compile_bundled.bat`，输出 `dist\Ben3CutoutBundled.dll`。
+
+`dist` 目录只用于打包，体积大，不进 Git。
 
 ## 用法
 
