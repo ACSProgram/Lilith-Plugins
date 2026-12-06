@@ -51,11 +51,15 @@ build\plugin\Ben3Cutout.json
 PlugIn\PAINT\
   Ben3CutoutBundled.dll
   OnnxRuntimeEngine\
+    Lilith-OnnxRuntimeEngine-Server.exe
+    *.bin
   model\ben3_fp32_opt.onnx
 ```
 
 - 不需要 `Ben3Cutout.json`。
-- 第一次执行滤镜时，DLL 自己启动 `OnnxRuntimeEngine`，端口自动从 `18767–18820` 里挑空闲的，再回退到系统临时端口。
+- `OnnxRuntimeEngine` 里的运行库统一改成 `.bin`（例如 `onnxruntime.bin`），CSP 不会把它们当插件 DLL 扫描。
+- 第一次执行滤镜时，DLL 在 `PlugIn\Ben3CutoutRuntime`（PAINT 的同级目录）生成真实 `.dll` 名字的运行时；同盘优先用硬链接，不复制 1.4GB。没有写权限时退回 `%LOCALAPPDATA%\Lilith-Ben3Cutout-Bundled\runtime`。
+- 端口自动从 `18767–18820` 里挑空闲的，再回退到系统临时端口。
 - 模型固定从 DLL 同目录的 `model\ben3_fp32_opt.onnx` 加载。
 - CSP 正常退出时直接停掉这个服务进程；插件崩溃或 CSP 被强杀时，Job 对象会一起杀掉子进程，避免孤儿服务。
 - 打包版滤镜名是 `BEN3 抠图（打包版）`，模块 ID 和 DLL 名都与外部版不同，可以并存，互不覆盖。

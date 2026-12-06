@@ -6,6 +6,7 @@
 
 # 打包产物（体积大，不进仓库）
 /dist/
+/Ben3CutoutRuntime/
 
 # 测试产物
 /mock_input.bmp

@@ -8,6 +8,116 @@
 
 #include "server_process.h"
 
+static std::wstring NormalizePath(const std::wstring& path) {
+    DWORD n = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (n == 0) return path;
+    std::vector<wchar_t> buf(n + 1, L'\0');
+    if (GetFullPathNameW(path.c_str(), n + 1, buf.data(), nullptr) == 0) return path;
+    return std::wstring(buf.data());
+}
+
+static bool EnsureDir(const std::wstring& dir) {
+    if (dir.empty()) return false;
+    if (CreateDirectoryW(dir.c_str(), nullptr)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+static bool EndsWith(const std::wstring& s, const std::wstring& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// 运行时目录必须放在 PAINT 之外，否则 CSP 仍会递归扫描真实 .dll。
+// 兼容两种情况：DLL 直接在 PAINT 下，或整个包放在 PAINT 的子目录里。
+static std::wstring RuntimeBaseDir(const std::wstring& dllDir) {
+    std::wstring path = NormalizePath(dllDir);
+    std::wstring upper = path;
+    if (!upper.empty()) CharUpperBuffW(upper.data(), (DWORD)upper.size());
+
+    size_t pos = upper.rfind(L"\\PAINT\\");
+    if (pos == std::wstring::npos) {
+        size_t tail = upper.rfind(L"\\PAINT");
+        if (tail != std::wstring::npos && tail + 6 == upper.size()) pos = tail;
+    }
+    if (pos != std::wstring::npos) {
+        return path.substr(0, pos); // PAINT 的上一级，例如 PlugIn
+    }
+    return NormalizePath(JoinPath(path, L".."));
+}
+
+// 打包目录里的运行库以 .dll.bin 存放，避免 CSP 把 OnnxRuntimeEngine 里的 DLL
+// 当成插件加载。启动前在 PAINT 之外准备一份真实 .dll 名字的运行时。
+static bool PrepareRuntime(const std::wstring& dllDir, std::wstring& runtimeDir, std::wstring& err) {
+    const std::wstring sourceDir = JoinPath(dllDir, L"OnnxRuntimeEngine");
+    if (GetFileAttributesW(sourceDir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        err = L"缺少 OnnxRuntimeEngine 文件夹";
+        return false;
+    }
+
+    // 优先放在 PAINT 的同级目录：同盘可以直接硬链接，不复制 1.4GB。
+    std::wstring candidate = NormalizePath(JoinPath(RuntimeBaseDir(dllDir), L"Ben3CutoutRuntime"));
+    if (!EnsureDir(candidate)) {
+        candidate.clear();
+    }
+
+    if (candidate.empty()) {
+        // 没写权限时退到 LOCALAPPDATA；跨盘会走复制。
+        wchar_t local[MAX_PATH] = {};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) {
+            err = L"无法创建运行时目录（PAINT 同级不可写，LOCALAPPDATA 不可用）";
+            return false;
+        }
+        candidate = NormalizePath(std::wstring(local) + L"\\Lilith-Ben3Cutout-Bundled\\runtime");
+        std::wstring base = NormalizePath(std::wstring(local) + L"\\Lilith-Ben3Cutout-Bundled");
+        EnsureDir(base);
+        if (!EnsureDir(candidate)) {
+            err = L"无法创建运行时目录: " + candidate;
+            return false;
+        }
+    }
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW((sourceDir + L"\\*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        err = L"读取 OnnxRuntimeEngine 目录失败";
+        return false;
+    }
+
+    bool ok = true;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+
+        std::wstring name = fd.cFileName;
+        std::wstring destName;
+        if (EndsWith(name, L".dll.bin")) {
+            destName = name.substr(0, name.size() - 4); // 兼容旧包：xxx.dll.bin -> xxx.dll
+        } else if (EndsWith(name, L".bin")) {
+            destName = name.substr(0, name.size() - 4) + L".dll"; // xxx.bin -> xxx.dll
+        } else {
+            destName = name;
+        }
+        const std::wstring src = JoinPath(sourceDir, name);
+        const std::wstring dst = JoinPath(candidate, destName);
+
+        DeleteFileW(dst.c_str());
+        if (!CreateHardLinkW(dst.c_str(), src.c_str(), nullptr)) {
+            if (!CopyFileW(src.c_str(), dst.c_str(), TRUE)) {
+                err = L"准备运行时文件失败: " + destName +
+                      L"（错误 " + std::to_wstring(GetLastError()) + L"）";
+                ok = false;
+                break;
+            }
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+
+    if (!ok) return false;
+    runtimeDir = candidate;
+    LogLine("bundled: runtime prepared at %s", WideToUtf8(runtimeDir).c_str());
+    return true;
+}
+
 static int FindFreePort() {
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 18767;
@@ -82,7 +192,10 @@ bool StartBundledServer(const std::wstring& dllDir, BundledServer& srv,
         return false;
     }
 
-    const std::wstring serverDir = JoinPath(dllDir, L"OnnxRuntimeEngine");
+    std::wstring serverDir;
+    if (!PrepareRuntime(dllDir, serverDir, err)) {
+        return false;
+    }
     const std::wstring serverExe = JoinPath(serverDir, L"Lilith-OnnxRuntimeEngine-Server.exe");
     const std::wstring modelPath = JoinPath(JoinPath(dllDir, L"model"), L"ben3_fp32_opt.onnx");
 
