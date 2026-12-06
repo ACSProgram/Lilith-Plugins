@@ -1,0 +1,25 @@
+# 构建产物
+bridge/build/*.dll
+bridge/build/*.obj
+bridge/build/*.exp
+bridge/build/*.lib
+bridge/build/*.log
+bridge/build/**/*.dll
+bridge/build/**/*.obj
+bridge/build/**/*.exp
+bridge/build/**/*.lib
+bridge/build/**/*.res
+bridge/build/**/*.log
+bridge/build/**/*.exe
+
+# 运行/调试产物
+*.pdb
+*.ilk
+__pycache__/
+
+# 旧注入探针占用的日志目录（CSP 重启后可删）
+/probes/
+
+# 内存快照（体积大且按 PID 失效）
+color_snapshots/
+*.bin

@@ -1,0 +1,19 @@
+# 构建产物
+/build/*
+!/build/compile.bat
+!/build/compile_test.bat
+!/build/compile_bundled.bat
+
+# 打包产物（体积大，不进仓库）
+/dist/
+/Ben3CutoutRuntime/
+
+# 测试产物
+/mock_input.bmp
+/selftest_alpha.pgm
+*.log
+__pycache__/
+
+# 调试产物
+*.pdb
+*.ilk

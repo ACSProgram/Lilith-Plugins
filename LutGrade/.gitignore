@@ -1,0 +1,15 @@
+# 构建产物
+build/plugin/*.obj
+build/plugin/*.res
+build/plugin/*.lib
+build/plugin/*.exp
+build/plugin/*.dll
+build/plugin/*.map
+build/plugin/*.lastpath
+build/test/*.obj
+build/test/*.exe
+build/**/*.pdb
+build/**/*.ilk
+
+# 日志
+*.log
