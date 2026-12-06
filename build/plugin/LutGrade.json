@@ -1,5 +1,6 @@
 {
   "showErrorDialog": false,
+  "preview": false,
   "maxPixels": 64000000,
   "uiMode": "button"
 }

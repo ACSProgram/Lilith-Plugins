@@ -39,6 +39,7 @@ struct PluginState {
 
     bool dialogOpen = false;
     bool showErrorDialog = false;
+    bool preview = false;
     long long maxPixels = 64000000LL;
     int uiMode = kUiFull;
     bool hasStringProp = false;
@@ -231,6 +232,8 @@ static void LoadConfig(PluginState* st) {
     if (text.empty()) return;
     bool b = st->showErrorDialog;
     if (JsonBool(text, "showErrorDialog", &b)) st->showErrorDialog = b;
+    bool pv = st->preview;
+    if (JsonBool(text, "preview", &pv)) st->preview = pv;
     long long n = st->maxPixels;
     if (JsonInt(text, "maxPixels", &n) && n >= 1000000LL && n <= 400000000LL) st->maxPixels = n;
     std::wstring mode;
@@ -240,7 +243,7 @@ static void LoadConfig(PluginState* st) {
         else if (mode == L"safe") st->uiMode = kUiSafe;
         else st->uiMode = kUiFull;
     }
-    LogLine("config: uiMode=%d showErrorDialog=%d maxPixels=%lld", st->uiMode, st->showErrorDialog ? 1 : 0, st->maxPixels);
+    LogLine("config: uiMode=%d showErrorDialog=%d preview=%d maxPixels=%lld", st->uiMode, st->showErrorDialog ? 1 : 0, st->preview ? 1 : 0, st->maxPixels);
 }
 
 // 上次使用的 LUT 路径，存在 DLL 同目录的纯文本里
@@ -449,6 +452,7 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
     TriglavPlugInHostObject host = server->hostObject;
     TriglavPlugInFilterRunRecord* frr = server->recordSuite.filterRunRecord;
     TriglavPlugInOffscreenService* os = server->serviceSuite.offscreenService;
+    LogLine("run: enter st=%p frr=%p os=%p", (void*)st, (void*)frr, (void*)os);
     if (!st || !frr || !os || !frr->getSourceOffscreenProc || !frr->getDestinationOffscreenProc) {
         Fail(st, L"宿主滤镜接口不完整");
         return;
@@ -464,20 +468,27 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
     TriglavPlugInInt state = kTriglavPlugInFilterRunProcessResultContinue;
     if (frr->processProc) {
         frr->processProc(&state, host, kTriglavPlugInFilterRunProcessStateStart);
+        LogLine("run: process start -> %d", (int)state);
         if (state == kTriglavPlugInFilterRunProcessResultExit) {
             *result = kTriglavPlugInCallResultSuccess;
             return;
         }
     }
 
-    // 读取参数
+    // 读取参数：宿主服务每次从 server 取，不依赖缓存的 state
+    TriglavPlugInStringService* ss = server->serviceSuite.stringService;
+    TriglavPlugInPropertyService* ps = server->serviceSuite.propertyService;
+    TriglavPlugInPropertyService2* ps2 = server->serviceSuite.propertyService2;
+    LogLine("run: services ss=%p ps=%p ps2=%p", (void*)ss, (void*)ps, (void*)ps2);
+
     TriglavPlugInPropertyObject prop = nullptr;
     std::wstring path;
     float strength = 100.f;
     if (frr->getPropertyProc && frr->getPropertyProc(&prop, host) == kTriglavPlugInAPIResultSuccess && prop) {
-        path = GetString(st->ss, st->ps2, prop, kPropLutPath);
-        strength = GetDecimal(st->ps, prop, kPropStrength, 100.f);
+        path = GetString(ss, ps2, prop, kPropLutPath);
+        strength = GetDecimal(ps, prop, kPropStrength, 100.f);
     }
+    LogLine("run: prop=%p strength=%.2f", (void*)prop, strength);
     if (path.empty()) path = st->lutPath.empty() ? LoadLastPath() : st->lutPath;
     if (path.empty()) {
         Fail(st, L"还没有选择 LUT 文件。请在面板里点“选择文件…”指定一个 .cube。");
@@ -488,10 +499,12 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
 
     // 先确认 LUT 可用，避免读了大图层才发现
     std::wstring lutErr;
+    LogLine("run: ensure lut %s", WideToUtf8(path).c_str());
     if (!EnsureLut(st, path, &lutErr)) {
         Fail(st, lutErr);
         return;
     }
+    LogLine("run: lut ready");
 
     // 图层
     TriglavPlugInOffscreenObject src = nullptr;
@@ -583,6 +596,7 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
         Fail(st, L"源图层分块读取失败");
         return;
     }
+    LogLine("run: buf=%zu srcblocks=%zu", st->buf.size(), srcBlocks.size());
 
     for (const RectI& blk : srcBlocks) {
         TriglavPlugInPoint pos = { blk.l, blk.t };
@@ -634,6 +648,7 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
     }
 
     st->applier.ApplyRgba8(st->buf.data(), (int)w, (int)h, (int)(W * 4), strength / 100.f, gray);
+    LogLine("run: applied %dx%d", (int)w, (int)h);
 
     if (frr->processProc) {
         TriglavPlugInInt pr = kTriglavPlugInFilterRunProcessResultContinue;
@@ -669,6 +684,7 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
         Fail(st, L"目标图层分块读取失败");
         return;
     }
+    LogLine("run: dstblocks=%zu", dstBlocks.size());
 
     if (frr->setProgressTotalProc) frr->setProgressTotalProc(host, (TriglavPlugInInt)dstBlocks.size());
     int done = 0;
@@ -874,7 +890,7 @@ struct PropDef {
 };
 
 static const PropDef kDecimalProps[] = {
-    { kPropStrength, kStrStrength, 's', 100.0, 0.0, 100.0 },
+    { kPropStrength, kStrStrength, 0, 100.0, 0.0, 100.0 },
 };
 
 static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* server) {
@@ -906,8 +922,10 @@ static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* serv
     fir->setFilterCategoryNameProc(server->hostObject, category, 'l');
     // 不设快捷键：accessKey 传 0
     fir->setFilterNameProc(server->hostObject, name, 0);
-    // 与 BEN3 一致先关预览，排除宿主在面板阶段触发预览渲染
-    if (fir->setCanPreviewProc) fir->setCanPreviewProc(server->hostObject, kTriglavPlugInBoolFalse);
+    // 预览由配置控制：默认关，确认稳定后再开
+    if (fir->setCanPreviewProc)
+        fir->setCanPreviewProc(server->hostObject,
+                               (g_state && g_state->preview) ? kTriglavPlugInBoolTrue : kTriglavPlugInBoolFalse);
 
     TriglavPlugInInt kinds[2] = {
         kTriglavPlugInFilterTargetKindRasterLayerRGBAlpha,
@@ -939,7 +957,7 @@ static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* serv
             if (!capPath || ps->addItemProc(prop, kPropLutPath, kTriglavPlugInPropertyValueTypeString,
                                             kTriglavPlugInPropertyValueKindDefault,
                                             kTriglavPlugInPropertyInputKindDefault,
-                                            capPath, 'f') != kTriglavPlugInAPIResultSuccess) {
+                                            capPath, 0) != kTriglavPlugInAPIResultSuccess) {
                 LogLine("filter init: string item add failed");
                 ok = false;
             } else {
@@ -972,18 +990,18 @@ static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* serv
                 if (mode == kUiCheckbox) {
                     r = ps->addItemProc(prop, kPropBrowse, kTriglavPlugInPropertyValueTypeBoolean,
                                         kTriglavPlugInPropertyValueKindDefault,
-                                        kTriglavPlugInPropertyInputKindDefault, capBrowse, 'b');
+                                        kTriglavPlugInPropertyInputKindDefault, capBrowse, 0);
                     useType = kTriglavPlugInPropertyValueTypeBoolean;
                 } else {
                     // 官方 Waveform 的按钮就是 Decimal + PushButton，照这个组合来
                     r = ps->addItemProc(prop, kPropBrowse, kTriglavPlugInPropertyValueTypeDecimal,
                                         kTriglavPlugInPropertyValueKindDefault,
-                                        kTriglavPlugInPropertyInputKindPushButton, capBrowse, 'b');
+                                        kTriglavPlugInPropertyInputKindPushButton, capBrowse, 0);
                     useType = kTriglavPlugInPropertyValueTypeDecimal;
                     if (r != kTriglavPlugInAPIResultSuccess) {
                         r = ps->addItemProc(prop, kPropBrowse, kTriglavPlugInPropertyValueTypeInteger,
                                             kTriglavPlugInPropertyValueKindDefault,
-                                            kTriglavPlugInPropertyInputKindPushButton, capBrowse, 'b');
+                                            kTriglavPlugInPropertyInputKindPushButton, capBrowse, 0);
                         useType = kTriglavPlugInPropertyValueTypeInteger;
                     }
                 }
