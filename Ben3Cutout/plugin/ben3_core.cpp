@@ -413,11 +413,6 @@ bool LoadConfigFile(const std::wstring& path, Ben3Config& cfg, std::wstring& err
     if (maxSide > 1024) maxSide = 1024;
     cfg.maxSide = (int)maxSide;
 
-    long long maxPixels = JInt(m, "maxPixels", cfg.maxPixels);
-    if (maxPixels < 1000000) maxPixels = 1000000;
-    if (maxPixels > 400000000LL) maxPixels = 400000000LL;
-    cfg.maxPixels = maxPixels;
-
     long long feather = JInt(m, "feather", cfg.feather);
     if (feather < 0) feather = 0;
     if (feather > 100) feather = 100;

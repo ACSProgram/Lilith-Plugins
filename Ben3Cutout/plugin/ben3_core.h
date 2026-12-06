@@ -23,7 +23,6 @@ struct Ben3Config {
     int loadTimeoutMs = 120000;
 
     int maxSide = 1024;              // 发给 BEN3 前的最长边
-    long long maxPixels = 150000000; // 超过这个像素数直接拒绝，避免爆内存
     int feather = 0;                 // 默认羽化像素
     long long idleUnloadMs = 600000;  // 空闲多久后自动 /unload；0 表示不自动卸载
 

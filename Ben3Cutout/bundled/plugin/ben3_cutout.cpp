@@ -635,19 +635,6 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
         return;
     }
 
-    // 属性：羽化
-    int feather = st ? st->cfg.feather : 0;
-    if (frr->getPropertyProc && ss->propertyService && ss->propertyService->getIntegerValueProc) {
-        TriglavPlugInPropertyObject prop = nullptr;
-        if (frr->getPropertyProc(&prop, host) == kTriglavPlugInAPIResultSuccess && prop) {
-            TriglavPlugInInt v = feather;
-            if (ss->propertyService->getIntegerValueProc(&v, prop, 1) == kTriglavPlugInAPIResultSuccess) {
-                feather = (int)v;
-            }
-        }
-    }
-    feather = ClampInt(feather, 0, 100);
-
     // 基础状态
     TriglavPlugInBool maskSelected = kTriglavPlugInBoolFalse;
     if (frr->isLayerMaskSelectedProc) frr->isLayerMaskSelectedProc(&maskSelected, host);
@@ -664,6 +651,22 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
             return;
         }
     }
+
+    // CSP synchronizes the current panel values when processing starts. Read
+    // the property after Start so this pass uses the value the user selected.
+    int feather = st ? st->cfg.feather : 0;
+    if (frr->getPropertyProc && ss->propertyService && ss->propertyService->getIntegerValueProc) {
+        TriglavPlugInPropertyObject prop = nullptr;
+        TriglavPlugInInt propertyResult = frr->getPropertyProc(&prop, host);
+        if (propertyResult == kTriglavPlugInAPIResultSuccess && prop) {
+            TriglavPlugInInt v = feather;
+            TriglavPlugInInt valueResult = ss->propertyService->getIntegerValueProc(&v, prop, 1);
+            if (valueResult == kTriglavPlugInAPIResultSuccess) {
+                feather = (int)v;
+            }
+        }
+    }
+    feather = ClampInt(feather, 0, 100);
 
     LayerInfo layer;
     layer.offscreenService = os;
@@ -688,11 +691,6 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
 
     layer.width = (int)w;
     layer.height = (int)h;
-
-    if ((long long)layer.width * layer.height > (st ? st->cfg.maxPixels : 150000000LL)) {
-        ReportFailure(st, L"图层像素数超过上限，已拒绝处理（可调大 maxPixels）");
-        return;
-    }
 
     TriglavPlugInRect lr = {};
     if (os->getRectProc && os->getRectProc(&lr, layer.source) == kTriglavPlugInAPIResultSuccess) {
@@ -955,7 +953,6 @@ static void ModuleInitialize(TriglavPlugInInt* result, TriglavPlugInPtr* data, T
         st->cfg.timeoutMs = 20000;
         st->cfg.loadTimeoutMs = 120000;
         st->cfg.maxSide = 1024;
-        st->cfg.maxPixels = 150000000;
         st->cfg.feather = 0;
         st->cfg.idleUnloadMs = 600000;
         st->cfg.logPath.clear();
@@ -997,14 +994,13 @@ static void ModuleInitialize(TriglavPlugInInt* result, TriglavPlugInPtr* data, T
     *result = kTriglavPlugInCallResultSuccess;
 }
 
-// 属性回调：CSP 会调用它来确认参数是否变化。
-// 本滤镜没有实时预览，参数变化不需要重算，直接返回 NoModify。
+// 羽化值在 ProcessStateStart 后读取。通知回调不访问属性对象，避免重入宿主属性服务。
 // 这个回调必须设置，否则宿主在打开滤镜/刷新属性时可能调用空指针。
 static void TRIGLAV_PLUGIN_CALLBACK FilterPropertyCallBack(TriglavPlugInInt* result,
-                                                           TriglavPlugInPropertyObject /*propertyObject*/,
-                                                           const TriglavPlugInInt /*itemKey*/,
+                                                           TriglavPlugInPropertyObject,
+                                                           const TriglavPlugInInt,
                                                            const TriglavPlugInInt /*notify*/,
-                                                           TriglavPlugInPtr /*data*/) {
+                                                           TriglavPlugInPtr) {
     if (result) *result = kTriglavPlugInPropertyCallBackResultNoModify;
 }
 
@@ -1077,11 +1073,6 @@ static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* serv
             }
 
             if (itemOk) {
-                // 官方内置滤镜会调用 PropertyService2::setItemStoreValueProc，
-                // 让 CSP 记住这个参数值；不调用时参数不会被保存。
-                if (ps2 && ps2->setItemStoreValueProc) {
-                    ps2->setItemStoreValueProc(prop, 1, kTriglavPlugInBoolTrue);
-                }
                 if (ps->setIntegerValueProc) ps->setIntegerValueProc(prop, 1, feather);
                 if (ps->setIntegerDefaultValueProc) ps->setIntegerDefaultValueProc(prop, 1, feather);
                 if (ps->setIntegerMinValueProc) ps->setIntegerMinValueProc(prop, 1, 0);

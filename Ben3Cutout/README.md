@@ -92,7 +92,6 @@ PlugIn\PAINT\
   "timeoutMs": 20000,
   "loadTimeoutMs": 120000,
   "maxSide": 1024,
-  "maxPixels": 150000000,
   "feather": 0,
   "idleUnloadMs": 600000,
   "logPath": ""
@@ -111,7 +110,6 @@ PlugIn\PAINT\
 | `timeoutMs` | `/infer` 超时。CPU 跑 BEN3 约 5 秒，建议 ≥ 15000。 |
 | `loadTimeoutMs` | `/load` 超时。模型大，建议 ≥ 60000。 |
 | `maxSide` | 发给 BEN3 前的最长边，最大 1024。 |
-| `maxPixels` | 图层像素数上限，超过直接拒绝，避免爆内存。 |
 | `feather` | 默认羽化像素；滤镜面板里还能改。 |
 | `idleUnloadMs` | 空闲多久后让服务端 `POST /unload` 释放 BEN3 显存，默认 `600000`（10 分钟）。`0` 关闭；只控制本插件加载的 BEN3。 |
 | `logPath` | 为空写 `%LOCALAPPDATA%\Lilith-Ben3Cutout.log`；可写相对 DLL 目录的路径。 |
@@ -132,7 +130,7 @@ PlugIn\PAINT\
 1. `hostVersion >= 2` 才继续；
 2. 设置分类/名称 → 预览开关 → 目标图层类型；
 3. 创建属性 → `setPropertyProc` → **`setPropertyCallBackProc`** → 释放属性；
-4. 通过 `PropertyService2::setItemStoreValueProc` 让 CSP 保存参数值。
+4. 不调用 `PropertyService2::setItemStoreValueProc`，参数由插件读取当前属性值。
 
 官方滤镜不调用 `setUseBlankImageProc`，本插件也不调用。属性回调必须存在，否则 CSP 在打开滤镜时可能调用空指针（BEX64 / c0000005）。
 
@@ -158,7 +156,7 @@ PlugIn\PAINT\
 - `/infer` 超时：WinHTTP 超时后退出，返回失败。
 - 响应不是合法 MessagePack / 缺 `alpha` / alpha 不是 1024×1024 float：拒绝写入，图层保持不动。
 - alpha 里有 NaN/Inf：按 0 处理并记日志。
-- 图层过大、通道类型不支持、选中的是图层蒙版、选区读不到：直接放弃，不写像素。
+- 通道类型不支持、选中的是图层蒙版、选区读不到：直接放弃，不写像素。
 - 所有分块访问都校验 rect / rowBytes / channel index，越界只跳过该分块。
 - 入口 `TriglavPluginCall` 外层兜 `try/catch(...)`，异常也只记日志 + 返回失败。
 
@@ -192,5 +190,5 @@ build\ben3_selftest.exe 127.0.0.1 18799
 - 不能在插件里新建图层或蒙版；输出是覆盖当前层像素（有撤销）。
 - 不能在插件里直接创建选区；有选区时只写选区内。
 - 滤镜同步执行，推理期间 CSP 界面会卡住；没有预览。
-- BEN3 输出固定 1024×1024，大画布上采样后边缘会偏软；需要更锐可以后续做分块推理。
+- 原始图层按宿主图块读取并缩小到最长边不超过 1024，再执行一次 BEN3 推理；结果按宿主图块上采样写回。超大图不再受固定像素数限制，但 BEN3 推理本身仍是单次 1024 边长输入。
 - 目前是黑白图输出，不是直接带 alpha；需要你在 CSP 里执行一次 `亮度转不透明度`。

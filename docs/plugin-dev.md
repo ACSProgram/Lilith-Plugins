@@ -27,7 +27,7 @@
 1. 检查 `hostVersion >= 2` 才继续；
 2. 设置分类/名称 → 预览开关 → 目标图层类型；
 3. 创建属性 → `setPropertyProc` → **`setPropertyCallBackProc`** → 释放属性；
-4. 需要宿主保存参数时再走 `PropertyService2::setItemStoreValueProc`（有崩溃风险，见第 6 节）。
+4. CSP 5.1.1.0 上不调用 `PropertyService2::setItemStoreValueProc`；每轮处理从运行属性对象读取当前值。
 
 - 属性回调必须设置，否则 CSP 打开滤镜或刷新属性时调用空指针，表现为 BEX64 / c0000005。
 - 官方滤镜不调用 `setUseBlankImageProc`，自己的插件也不要调。
@@ -39,6 +39,8 @@
 - `PushButton` 必须给 min/max，否则构建面板阶段宿主直接崩。
 - `String` 控件官方滤镜没用过，宿主行为未验证，不要默认启用。
 - 回调里不要回写属性值；返回 `Modify` 会请求宿主重新处理属性/滤镜。若运行中收到连续值通知，应合并同一轮请求，避免每个通知都触发重启。按钮动作需要独立保留其重启请求，不能被滑杆通知的合并逻辑吞掉。
+- 通知回调可能在宿主属性通知栈内重入，不要在回调里再调用属性服务读取值；在滤镜运行阶段读取。
+- 当前属性值在 `ProcessStateStart` 后读取。Ben3Cutout 在 Start 前读到的是默认值，即使 getter 返回成功；跨插件不要把初始化时或 Start 前的值当成用户当前值。
 
 ## 4. 预览
 
@@ -63,7 +65,8 @@
 | 现象 | 原因与处理 |
 | --- | --- |
 | 打开滤镜 / 刷新属性时 BEX64、c0000005 | 没设 `setPropertyCallBackProc`，宿主调了空指针 |
-| 打开属性面板就崩（BEX64，日志只有 init） | 5.1.1.0 上开了 `setItemStoreValueProc`；关掉，参数在 `PropertyCallBack` 里缓存到插件 state |
+| 打开属性面板就崩（BEX64，日志只有 init） | 检查是否调用 `setItemStoreValueProc`；5.1.1.0 上已验证该调用会导致属性面板崩溃 |
+| 滑块值每次都像默认值 | 在 `ProcessStateStart` 后读取运行属性；Start 前 getter 即使成功也可能返回默认值 |
 | 构建面板阶段宿主崩溃 | `PushButton` 没给 min/max |
 | 参数通知或预览切换后滤镜提前完成 | 检查 `processProc` 的返回值；`Restart` 后重跑处理且不重复 `Start`，`Exit` 时结束当前处理，不要把它当作稳定完成 |
 | 启动弹「需要最新版 PAINT」 | `0x101` 返回 -1，或没写 `*status` / `*instance` |
