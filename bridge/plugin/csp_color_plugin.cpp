@@ -21,6 +21,15 @@
 //     由 GetMessage/PeekMessage 触发执行；主窗口只用来定位线程，不改它的任何状态。
 //   - 每个调用自带事件对象，PostThreadMessage/PostMessage(WM_NULL) 唤醒 UI 线程；
 //     引用计数在锁内递减，超时后仍在执行的对象由钩子引用收尾，不会悬空。
+// 2026-12-06 v9：
+//   - 钩子改由常驻线程 UiHookOwnerThread 独占安装/重挂。SetWindowsHookEx 的钩子归安装它的
+//     线程所有，安装线程一退出系统就撤掉（v8 把它装在创完管道线程就退出的 StartServers 上，
+//     结果之后所有请求都 500 ms 超时）。其它线程只复用已挂好的钩子，需要时发请求等 owner 动手。
+// 2026-12-06 v10：
+//   - 挂载前自检“这条线程真的在抽消息”：两轮探针（60 ms → 等 200 ms → 300 ms），避免启动早期
+//     因 UI 线程还没进消息循环而假阴性；候选窗口按面积排序、跳过最小化窗口，最多 6 个。
+//   - 线程钩子的 hMod 按文档传 NULL；连续 3 次超时标记钩子失效，下一次请求触发重挂并自检。
+//   - 排查用的诊断日志：hook entry #n / ui execute #n / timeout op=… 各自只记前几条。
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -136,6 +145,18 @@ static DWORD g_ui_thread_id;
 static HHOOK g_ui_hook;
 static volatile LONG g_pending_calls;   // 已登记、等 UI 线程执行的调用数（快速路径闸门）
 static volatile LONG g_ui_busy;         // UI 线程内部的重入保护
+static volatile LONG g_hook_seen;       // 钩子被调用过的次数（装钩子后用它自检“这条线程真的在抽消息”）
+static volatile LONG g_exec_seen;       // 在 UI 线程执行过的调用数（只用于前几条诊断日志）
+static volatile LONG g_ui_fail_streak;  // 连续超时次数，用来判断钩子已失效并重挂
+static volatile LONG g_ui_stale;        // 钩子疑似失效（线程换了/消息泵没了）
+static volatile DWORD g_attach_fail_tick; // 上次挂载失败的时间（owner 写、各请求线程读），避免每个请求都去探一遍
+
+// 钩子归“调用 SetWindowsHookEx 的那个线程”所有：那个线程一退出，系统就撤掉钩子。
+// 所以挂载/重挂只在 UiHookOwnerThread 上做，其它线程发请求并等结果，绝不自己装。
+static HANDLE g_ui_attach_wake;         // auto-reset，唤醒 owner 线程去挂载
+static volatile LONG g_ui_attach_gen;   // 每次挂载尝试结束 +1，请求方靠它判断“这次尝试做完了”
+static volatile LONG g_ui_owner_tid;    // owner 线程 id：只许它装钩子
+static volatile LONG g_hook_attach_seen; // 本次挂载内钩子被调用次数（重挂后重新记几条诊断日志）
 
 static void Log(const char* format, ...) {
     if (!g_log) return;
@@ -600,89 +621,204 @@ static BridgeCall* AllocCall() {
     return call;
 }
 
-struct WindowSearch {
-    DWORD pid;
-    HWND best;
-    LONGLONG best_area;
+static LRESULT CALLBACK UiGetMessageHook(int code, WPARAM wparam, LPARAM lparam);
+
+// 候选窗口：主窗口只当“线程定位器”用，读它属于哪个线程，不改它的窗口过程/样式/属性。
+// CSP 的顶层窗口不一定都在同一个线程上，所以按面积取几个，逐个实测“这条线程真在抽消息”。
+struct UiCandidate {
+    HWND hwnd;
+    DWORD tid;
+    LONGLONG area;
 };
 
-static BOOL CALLBACK EnumMainWindowProc(HWND hwnd, LPARAM lparam) {
-    WindowSearch* search = reinterpret_cast<WindowSearch*>(lparam);
+static const int MAX_UI_CANDIDATES = 6;
+
+struct CandidateSearch {
+    DWORD pid;
+    UiCandidate items[MAX_UI_CANDIDATES];
+    int count;
+};
+
+static BOOL CALLBACK EnumCandidateProc(HWND hwnd, LPARAM lparam) {
+    CandidateSearch* search = reinterpret_cast<CandidateSearch*>(lparam);
     DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != search->pid) return TRUE;
+    DWORD tid = GetWindowThreadProcessId(hwnd, &pid);   // 返回线程号，顺手当窗口有效性检查
+    if (!tid || pid != search->pid) return TRUE;
     if (!IsWindowVisible(hwnd)) return TRUE;
     if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+    if (IsIconic(hwnd)) return TRUE;   // 最小化窗口的坐标在 -32000，不参与面积排序
     RECT rect = {};
     if (!GetWindowRect(hwnd, &rect)) return TRUE;
+
+    for (int i = 0; i < search->count; ++i) {
+        if (search->items[i].tid == tid) return TRUE;  // 一个线程只留一个候选
+    }
+
     LONGLONG area = static_cast<LONGLONG>(rect.right - rect.left) *
         static_cast<LONGLONG>(rect.bottom - rect.top);
-    if (area > search->best_area) {
-        search->best_area = area;
-        search->best = hwnd;
+    if (search->count == MAX_UI_CANDIDATES && area <= search->items[search->count - 1].area)
+        return TRUE;
+
+    int slot = search->count < MAX_UI_CANDIDATES ? search->count++ : MAX_UI_CANDIDATES - 1;
+    while (slot > 0 && search->items[slot - 1].area < area) {
+        search->items[slot] = search->items[slot - 1];
+        --slot;
     }
+    search->items[slot].hwnd = hwnd;
+    search->items[slot].tid = tid;
+    search->items[slot].area = area;
     return TRUE;
 }
 
-static HWND FindMainWindow() {
-    WindowSearch search = {};
+// 按面积从大到小返回候选窗口（同一线程只留面积最大的那个），最多 capacity 个。
+static int CollectUiCandidates(UiCandidate* out, int capacity) {
+    if (capacity <= 0) return 0;
+    CandidateSearch search = {};
     search.pid = GetCurrentProcessId();
-    EnumWindows(EnumMainWindowProc, reinterpret_cast<LPARAM>(&search));
-    return search.best;
+    EnumWindows(EnumCandidateProc, reinterpret_cast<LPARAM>(&search));
+    int count = search.count < capacity ? search.count : capacity;
+    for (int i = 0; i < count; ++i) out[i] = search.items[i];
+    return count;
 }
 
-static LRESULT CALLBACK UiGetMessageHook(int code, WPARAM wparam, LPARAM lparam);
+// 主窗口 = 面积最大的候选。只在编组钩子不可用时给编辑门控兜底。
+static HWND FindMainWindow() {
+    UiCandidate candidates[MAX_UI_CANDIDATES] = {};
+    return CollectUiCandidates(candidates, MAX_UI_CANDIDATES) > 0 ? candidates[0].hwnd : nullptr;
+}
 
-// 主窗口只当“UI 线程定位器”：读它属于哪个线程，不改它的窗口过程、样式或属性。
-// 所以枚举到哪个顶层窗口都不影响正确性，只要它在该线程上（此前用 SetWindowLongPtr
-// 替换 WndProc 的做法会让 CSP/comctl32 的子类链以插件过程收尾，形成自我递归 → 栈溢出，
-// 2026-12-06 由 10 个崩溃 dump 确认，详见 docs/bridge.md）。
-static bool EnsureUiThread() {
+static const DWORD UI_ATTACH_COOLDOWN_MS = 1500;  // 挂载失败后的冷静期，避免每个请求都去探一轮
+static const DWORD UI_ATTACH_WAIT_MS = 2000;      // 请求方等 owner 线程出结果的上限
+
+// 装好钩子后自检：往这条线程发 WM_NULL（线程消息 + 窗口消息各一条），看钩子有没有被调用。
+// 分两轮：先短探 60 ms，不成再等 200 ms 长探 300 ms。CSP 启动早期 UI 线程常常还没进消息循环，
+// 单轮短探针会假阴性（2026-12-06 实机：探针超时后几毫秒同一条线程就正常收到消息）。
+static bool ProbeUiThread(HWND hwnd, DWORD thread_id) {
+    LONG before = g_hook_seen;
+    for (int round = 0; round < 2; ++round) {
+        PostThreadMessageW(thread_id, WM_NULL, 0, 0);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        int steps = round ? 20 : 6;
+        for (int i = 0; i < steps; ++i) {
+            Sleep(round ? 15 : 10);
+            if (g_hook_seen != before) return true;
+        }
+        if (round == 0) Sleep(200);   // 给启动期的 UI 线程一点时间进消息循环
+    }
+    Log("hook probe timeout hwnd=%p tid=%lu\n", reinterpret_cast<void*>(hwnd), thread_id);
+    return false;
+}
+
+// 已挂好的钩子是否还能用。只读快照：这些字段只有 owner 线程写，对齐的 4/8 字节读不会撕裂，
+// 所以这里不取锁，免得请求方在 owner 挂载期间被挡住（单个候选的探针最长约 0.6 s，最多 6 个候选）。
+static bool HookUsable() {
+    if (!g_ui_hook || !g_ui_thread_id || !g_ui_hwnd) return false;
+    if (InterlockedCompareExchange(&g_ui_stale, 0, 0)) return false;
+    if (!IsWindow(g_ui_hwnd)) return false;
+    return GetWindowThreadProcessId(g_ui_hwnd, nullptr) == g_ui_thread_id;
+}
+
+// 真正装钩子：只允许 owner 线程调用（钩子归安装它的线程所有，见 UiHookOwnerThread 的注释）。
+static bool AttachUiHook() {
+    DWORD self = GetCurrentThreadId();
+    if (self != static_cast<DWORD>(InterlockedCompareExchange(&g_ui_owner_tid, 0, 0))) {
+        Log("ui attach refused: tid=%lu is not owner\n", self);
+        return HookUsable();
+    }
     EnterCriticalSection(&g_ui_lock);
-    if (g_ui_hook && g_ui_thread_id && g_ui_hwnd && IsWindow(g_ui_hwnd) &&
-        GetWindowThreadProcessId(g_ui_hwnd, nullptr) == g_ui_thread_id) {
+    if (HookUsable()) {
         LeaveCriticalSection(&g_ui_lock);
         return true;
     }
+    // 冷静期只在请求方（EnsureUiThread）判，owner 自己的重试不受限；这里保留一次兜底，
+    // 正常情况下 owner 启动重试的间隔（300/600/900/1200 ms）已足够错开。
+    if (g_attach_fail_tick && GetTickCount() - g_attach_fail_tick < UI_ATTACH_COOLDOWN_MS) {
+        LeaveCriticalSection(&g_ui_lock);
+        return false;
+    }
 
-    HWND hwnd = FindMainWindow();
-    if (!hwnd) {
+    if (g_ui_hook) {
+        UnhookWindowsHookEx(g_ui_hook);
+        g_ui_hook = nullptr;
+    }
+    g_ui_hwnd = nullptr;
+    g_ui_thread_id = 0;
+    InterlockedExchange(&g_ui_stale, 0);
+
+    UiCandidate candidates[MAX_UI_CANDIDATES] = {};
+    int count = CollectUiCandidates(candidates, MAX_UI_CANDIDATES);
+    if (!count) {
         LeaveCriticalSection(&g_ui_lock);
         Log("ui window not found\n");
         return false;
     }
-    DWORD thread_id = GetWindowThreadProcessId(hwnd, nullptr);
-    if (!thread_id) {
-        LeaveCriticalSection(&g_ui_lock);
-        Log("ui thread id unavailable\n");
-        return false;
-    }
-
-    if (g_ui_hook && g_ui_thread_id != thread_id) {
-        UnhookWindowsHookEx(g_ui_hook);
-        g_ui_hook = nullptr;
-    }
-    if (!g_ui_hook) {
-        HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, UiGetMessageHook, g_instance, thread_id);
+    for (int i = 0; i < count; ++i) {
+        // 线程钩子的 hMod 按文档要传 NULL（钩子过程在本进程内）；传模块句柄属于未定义用法
+        HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, UiGetMessageHook, nullptr,
+                                       candidates[i].tid);
         if (!hook) {
-            LeaveCriticalSection(&g_ui_lock);
-            Log("getmessage hook install failed thread=%lu error=%lu\n", thread_id, GetLastError());
-            return false;
+            Log("getmessage hook install failed tid=%lu error=%lu\n",
+                candidates[i].tid, GetLastError());
+            continue;
         }
         g_ui_hook = hook;
+        if (ProbeUiThread(candidates[i].hwnd, candidates[i].tid)) {
+            g_ui_hwnd = candidates[i].hwnd;
+            g_ui_thread_id = candidates[i].tid;
+            g_attach_fail_tick = 0;
+            InterlockedExchange(&g_ui_fail_streak, 0);
+            InterlockedExchange(&g_hook_attach_seen, 0);
+            InterlockedExchange(&g_exec_seen, 0);
+            LeaveCriticalSection(&g_ui_lock);
+            Log("ui message hook attached hwnd=%p tid=%lu (candidate %d/%d)\n",
+                reinterpret_cast<void*>(candidates[i].hwnd), candidates[i].tid, i + 1, count);
+            return true;
+        }
+        UnhookWindowsHookEx(hook);
+        g_ui_hook = nullptr;
     }
-    g_ui_hwnd = hwnd;
-    g_ui_thread_id = thread_id;
+    g_attach_fail_tick = GetTickCount();
     LeaveCriticalSection(&g_ui_lock);
-    Log("ui message hook attached hwnd=%p tid=%lu\n", reinterpret_cast<void*>(hwnd), thread_id);
-    return true;
+    Log("ui message hook attach failed: no pumping ui thread in %d candidates\n", count);
+    return false;
+}
+
+// 任意线程可用：已挂好就用；不能用就唤起 owner 线程挂载并等它出结果（成功/失败都会推进代数）。
+// 等待按挂钟截止时间算，不按 Sleep 次数累加：Sleep(5) 的实际精度约 15 ms，按次数算会把 2 s 拖成好几秒。
+static bool EnsureUiThread() {
+    if (HookUsable()) return true;
+    if (GetCurrentThreadId() == static_cast<DWORD>(InterlockedCompareExchange(&g_ui_owner_tid, 0, 0))) {
+        bool ok = AttachUiHook();
+        InterlockedIncrement(&g_ui_attach_gen);
+        return ok;
+    }
+    if (g_attach_fail_tick && GetTickCount() - g_attach_fail_tick < UI_ATTACH_COOLDOWN_MS) return false;
+    if (!g_ui_attach_wake) return false;   // owner 线程没起来，没人会去挂载
+    LONG ticket = InterlockedCompareExchange(&g_ui_attach_gen, 0, 0);
+    SetEvent(g_ui_attach_wake);
+    ULONGLONG deadline = GetTickCount64() + UI_ATTACH_WAIT_MS;
+    while (GetTickCount64() < deadline) {
+        Sleep(5);
+        if (InterlockedCompareExchange(&g_ui_attach_gen, 0, 0) != ticket) break;
+    }
+    return HookUsable();
 }
 
 // 在 CSP UI 线程执行登记的调用：由该线程的 GetMessage/PeekMessage 触发，不经过任何
 // 窗口过程，因此不会和 CSP/comctl32 的子类链互相调用。没活儿时只做一次原子读。
 // 执行期间可能触发 CSP 重绘、重新抽消息：用 g_ui_busy 挡住嵌套，剩下的一次由外层跑完。
 static LRESULT CALLBACK UiGetMessageHook(int code, WPARAM wparam, LPARAM lparam) {
-    if (code == HC_ACTION && g_pending_calls > 0 &&
+    if (code != HC_ACTION) return CallNextHookEx(g_ui_hook, code, wparam, lparam);
+    InterlockedIncrement(&g_hook_seen);   // 挂载自检靠它判断“这条线程真的在抽消息”
+    LONG attach_seen = InterlockedIncrement(&g_hook_attach_seen);
+    if (attach_seen <= 3) {   // 每次挂载只记前 3 条，重挂后仍然能看到“钩子确实在跑”
+        MSG* msg = reinterpret_cast<MSG*>(lparam);
+        Log("hook entry #%ld msg=0x%X hwnd=%p pending=%ld thread=%lu\n", attach_seen,
+            msg ? msg->message : 0,
+            msg ? reinterpret_cast<void*>(msg->hwnd) : nullptr,
+            g_pending_calls, GetCurrentThreadId());
+    }
+    if (g_pending_calls > 0 &&
         InterlockedCompareExchange(&g_ui_busy, 1, 0) == 0) {
         for (;;) {
             BridgeCall* batch[MAX_LIVE_CALLS];
@@ -701,6 +837,11 @@ static LRESULT CALLBACK UiGetMessageHook(int code, WPARAM wparam, LPARAM lparam)
                 BridgeCall* call = batch[i];
                 if (InterlockedCompareExchange(&call->state, STATE_RUNNING, STATE_PENDING) ==
                     STATE_PENDING) {
+                    LONG executed = InterlockedIncrement(&g_exec_seen);
+                    if (executed <= 6) {
+                        Log("ui execute #%ld op=%d thread=%lu\n", executed, call->op,
+                            GetCurrentThreadId());
+                    }
                     ExecuteCallOnUi(call);
                     InterlockedExchange(&call->state, STATE_DONE);
                     SetEvent(call->done);
@@ -732,21 +873,27 @@ static int InvokeOnUiThread(BridgeCall* call) {
 
     // 唤醒 UI 线程：线程消息 + 主窗口消息各发一条，任一条能被它的消息循环取到就够。
     // 都是 WM_NULL，不改变任何状态；只用 Post，不等它的窗口过程。
-    DWORD thread_id = 0;
-    HWND hwnd = nullptr;
-    EnterCriticalSection(&g_ui_lock);
-    thread_id = g_ui_thread_id;
-    hwnd = g_ui_hwnd;
-    LeaveCriticalSection(&g_ui_lock);
+    // 这两个字段只有 owner 线程写，对齐的 4/8 字节读不会撕裂，这里不取锁（避免挂载期间被挡住）。
+    DWORD thread_id = g_ui_thread_id;
+    HWND hwnd = g_ui_hwnd;
     PostThreadMessageW(thread_id, WM_NULL, 0, 0);
     if (hwnd) PostMessageW(hwnd, WM_NULL, 0, 0);
 
     if (WaitForSingleObject(call->done, UI_CALL_TIMEOUT_MS) == WAIT_OBJECT_0) {
+        InterlockedExchange(&g_ui_fail_streak, 0);
         return ERR_OK;
     }
     if (InterlockedCompareExchange(&call->state, STATE_ABANDONED, STATE_PENDING) ==
         STATE_PENDING) {
         InterlockedDecrement(&g_pending_calls);   // 没人会再执行它，自己把闸门计数还回去
+    }
+    Log("timeout op=%d state=%ld pending=%ld hook_seen=%ld thread=%lu\n", call->op,
+        call->state, g_pending_calls, g_hook_seen, g_ui_thread_id);
+    // 连续多次超时说明钩子已不可用（线程换了、消息泵没了）：标记失效，下次请求会重挂并自检
+    if (InterlockedIncrement(&g_ui_fail_streak) >= 3) {
+        if (InterlockedCompareExchange(&g_ui_stale, 1, 0) == 0) {
+            Log("ui thread unresponsive, re-attach scheduled\n");
+        }
     }
     call->error = ERR_UI_TIMEOUT;
     return ERR_UI_TIMEOUT;
@@ -1117,7 +1264,11 @@ static HWND HotkeyTargetWindow() {
 
 static bool InstallEditGateBreakpoints() {
     if (g_edit_gate_installed) return true;
-    EnsureUiThread();
+    // 编组钩子没挂上时这里会退化成重新枚举窗口，可能选到别的线程（门控就完全收不到命中），
+    // 所以失败要留一行日志，方便对照"edit gate installed"的 tid 是不是编组线程。
+    if (!EnsureUiThread()) {
+        Log("edit gate: ui thread hook unavailable, falling back to window enumeration\n");
+    }
 
     if (!g_edit_gate_veh) {
         g_edit_gate_veh = AddVectoredExceptionHandler(1, EditGateExceptionHandler);
@@ -1804,13 +1955,38 @@ static DWORD WINAPI PipeServer(LPVOID) {
     }
 }
 
+// 钩子归“调用 SetWindowsHookEx 的那个线程”所有：那个线程一退出，系统就把钩子撤掉，之后再也
+// 不会触发（2026-12-06 实测：工作线程装完立刻退出 → 钩子零命中；同线程留着不退出 → 正常命中）。
+// 所以装钩子这件事只在这个常驻线程上做；其它线程（管道线程、事件连接线程、热键线程）只允许
+// 复用已挂好的钩子，需要挂载时通过 g_ui_attach_wake 请求这里动手并等结果。
+static DWORD WINAPI UiHookOwnerThread(LPVOID) {
+    InterlockedExchange(&g_ui_owner_tid, static_cast<LONG>(GetCurrentThreadId()));
+    // 启动早期 CSP 可能还没建好主窗口、或 UI 线程还没进消息循环：几轮递增间隔重试。
+    // 间隔小于冷静期（1.5 s）的那几次会被 AttachUiHook 直接拒掉、等于空转，只花一次判断。
+    for (int i = 0; i < 4; ++i) {
+        if (AttachUiHook()) break;
+        Sleep(300 * (i + 1));
+    }
+    InterlockedIncrement(&g_ui_attach_gen);
+    for (;;) {
+        // 线程必须一直活着，钩子才不会被系统撤掉；空闲时只等唤醒事件。
+        // 事件对象万一建不出来（内存耗尽）退化成 1 s 轮询，不能空转。
+        if (g_ui_attach_wake) WaitForSingleObject(g_ui_attach_wake, INFINITE);
+        else Sleep(1000);
+        AttachUiHook();
+        InterlockedIncrement(&g_ui_attach_gen);
+    }
+}
+
 static DWORD WINAPI StartServers(LPVOID) {
     OpenLog();
     wchar_t module_path[MAX_PATH] = {};
     GetModuleFileNameW(g_instance, module_path, MAX_PATH);
     Log("plugin loaded module=%ls pid=%lu base=%p build-check=%u\n", module_path,
         GetCurrentProcessId(), reinterpret_cast<void*>(g_base), g_supported_build ? 1u : 0u);
-    EnsureUiThread();
+    if (!g_ui_attach_wake) g_ui_attach_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE owner = CreateThread(nullptr, 0, UiHookOwnerThread, nullptr, 0, nullptr);
+    if (owner) CloseHandle(owner);
     StartEventSystem();
     for (int i = 0; i < PIPE_SERVER_THREADS; ++i) {
         HANDLE worker = CreateThread(nullptr, 0, PipeServer, nullptr, 0, nullptr);

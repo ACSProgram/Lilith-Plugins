@@ -2,7 +2,7 @@
 
 给 CLIP STUDIO PAINT EX 5.1.1.0 x64 提供"外部进程读写主色/副色、读取颜色历史"的能力。不依赖官方 SDK（官方 SDK 没有颜色接口），通过进程内 DLL + 本机命名管道（JSON Lines）实现。
 
-当前状态：**插件形态与注入形态都已双向验证**。插件 DLL 放进 `PlugIn\PAINT`，CSP 启动即加载；主色/副色读写、颜色历史读取、写后读回都正常。所有 CSP 内部颜色调用编组到 CSP UI 线程执行（装在 CSP 该线程上的 `WH_GETMESSAGE` 钩子，不子类化主窗口），不再跨线程碰内部状态。`get` 约 0.17 ms/次（100 Hz 持久连接，p50），主色真实变色写 1.6–11.8 ms/次（CSP 重绘成本）。
+当前状态：插件形态与注入形态都可读写。插件形态（`WH_GETMESSAGE` 钩子编组、钩子只由常驻线程安装、不子类化主窗口）已在 v10 构建上实机验证 `ping`/`get`/`get_sub`/`set`/`set_sub`/`status`/`history` 的往返与写后读回，同一连接连发 200 次 `get` p50 0.05 ms（2026-12-06，`docs/bridge.md` §11）。
 
 ## 目录
 
@@ -57,6 +57,7 @@ python bridge\bench\bench_client.py
 - 版本锁定 5.1.1.0：升级后桥接会校验失败并拒绝调用，不会乱写。
 - 热键走独立事件通道（`docs/bridge.md` §10）：低层键盘钩子装在本进程，只处理 CSP 前台时的按键，不是全局热键；修饰键精确匹配，没有绑定时不装钩子。事件用重叠写推送，客户端不读不会拖住 CSP。已实机验证（投递、`Ctrl+S` 不误触、多客户端隔离、编辑态门控）。
 - **不要子类化 CSP 主窗口的 WndProc**：它已经被 comctl32 子类化链接管，裸 `SetWindowLongPtr(GWLP_WNDPROC)` 会让链以插件过程收尾并自我递归，CSP 直接栈溢出（2026-12-06，11 次崩溃、10 个 dump 确认，详见 `docs/bridge.md` §11）。UI 线程编组改用该线程上的 `WH_GETMESSAGE` 钩子。
+- **钩子必须由常驻线程安装，且只许一个线程装**：`SetWindowsHookEx` 的钩子归调用它的线程所有，那个线程一退出系统就撤掉、之后永不触发。早期挂载和所有重挂都只发生在 `UiHookOwnerThread`，其它线程只复用或请求它动手（`docs/bridge.md` §11）。
 
 ## 维护
 
