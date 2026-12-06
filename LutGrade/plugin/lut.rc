@@ -3,8 +3,8 @@
 #pragma code_page(65001)
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,1,6,0
+PRODUCTVERSION 0,1,6,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Lilith"
             VALUE "FileDescription", "LutGrade Filter"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "0.1.6.0"
             VALUE "InternalName", "LutGrade"
             VALUE "OriginalFilename", "LutGrade.dll"
             VALUE "ProductName", "LutGrade"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "0.1.6.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -34,7 +34,6 @@ STRINGTABLE
 BEGIN
     101 "Lilith"
     102 "LUT 调色"
-    103 "LUT 文件"
-    104 "选择 LUT 文件…"
-    105 "强度"
+    103 "选择 LUT 文件…"
+    104 "强度"
 END

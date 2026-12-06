@@ -1,5 +1,6 @@
 // LutGrade 独立自测：不依赖 CSP，验证 .cube 解析、插值和混合。
 #include <cstdint>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -165,6 +166,36 @@ static void TestStrength() {
     Check(p.c[0] == 128 && p.c[1] == 128 && p.c[2] == 128, "50% 强度混合");
 }
 
+static void TestChunkedApply() {
+    std::string text = MakeCube3D(2, true);
+    lutgrade::CubeLut cube;
+    std::string err;
+    Check(cube.Parse(text.data(), text.size(), &err), "分块测试 LUT 解析");
+    lutgrade::LutApplier ap;
+    Check(ap.Prepare(cube, &err), "分块测试 LUT 预处理");
+
+    const int width = 37;
+    const int height = 29;
+    std::vector<uint8_t> whole((size_t)width * height * 4);
+    for (size_t i = 0; i < whole.size(); i++) whole[i] = (uint8_t)(i * 29 + 7);
+    std::vector<uint8_t> chunked = whole;
+
+    ap.ApplyRgba8(whole.data(), width, height, width * 4, 0.35f, false);
+    for (int top = 0; top < height; top += 5) {
+        int rows = (std::min)(5, height - top);
+        ap.ApplyRgba8(chunked.data() + (size_t)top * width * 4,
+                      width, rows, width * 4, 0.35f, false);
+    }
+    Check(whole == chunked, "同一强度下整图与分块结果一致");
+
+    std::vector<uint8_t> fullStrength((size_t)width * height * 4);
+    for (size_t i = 0; i < fullStrength.size(); i++) fullStrength[i] = (uint8_t)(i * 29 + 7);
+    chunked = fullStrength;
+    ap.ApplyRgba8(chunked.data(), width, height, width * 4, 1.f, false);
+    ap.ApplyRgba8(fullStrength.data(), width, height, width * 4, 1.f, false);
+    Check(chunked == fullStrength, "缓存混合表随强度变化重建");
+}
+
 static void TestBadInput() {
     lutgrade::CubeLut cube;
     std::string err;
@@ -203,18 +234,22 @@ static void Bench() {
     if (!cube.Parse(text.data(), text.size(), &err)) { Check(false, "bench 解析"); return; }
     lutgrade::LutApplier ap;
 
-    ULONGLONG t0 = GetTickCount64();
+    LARGE_INTEGER frequency{}, start{}, finish{};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
     ap.Prepare(cube, &err);
-    ULONGLONG t1 = GetTickCount64();
-    std::printf("[TIME] 33^3 建 256^3 表: %llu ms\n", (unsigned long long)(t1 - t0));
+    QueryPerformanceCounter(&finish);
+    double prepareMs = (double)(finish.QuadPart - start.QuadPart) * 1000.0 / (double)frequency.QuadPart;
+    std::printf("[TIME] 33^3 建 256^3 表: %.2f ms\n", prepareMs);
 
     int w = 2048, h = 2048;
     std::vector<uint8_t> img((size_t)w * h * 4);
     for (size_t i = 0; i < img.size(); i++) img[i] = (uint8_t)(i * 37 + 11);
-    t0 = GetTickCount64();
+    QueryPerformanceCounter(&start);
     ap.ApplyRgba8(img.data(), w, h, w * 4, 1.f, false);
-    t1 = GetTickCount64();
-    std::printf("[TIME] %dx%d 应用: %llu ms\n", w, h, (unsigned long long)(t1 - t0));
+    QueryPerformanceCounter(&finish);
+    double applyMs = (double)(finish.QuadPart - start.QuadPart) * 1000.0 / (double)frequency.QuadPart;
+    std::printf("[TIME] %dx%d 应用: %.2f ms\n", w, h, applyMs);
 }
 
 int main(int argc, char** argv) {
@@ -226,6 +261,7 @@ int main(int argc, char** argv) {
     TestGray();
     TestDomain();
     TestStrength();
+    TestChunkedApply();
     TestBadInput();
     TestFileLoad();
     Bench();

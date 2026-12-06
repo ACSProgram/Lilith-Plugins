@@ -38,17 +38,20 @@
 - 已验证可用的控件组合：`Decimal + Default`（滑杆）、`Decimal + PushButton`（按钮）、`Boolean + Default`（勾选）。
 - `PushButton` 必须给 min/max，否则构建面板阶段宿主直接崩。
 - `String` 控件官方滤镜没用过，宿主行为未验证，不要默认启用。
-- 回调里只读值、只改插件自己的 state；不要回写属性值，也不要返回 `Modify`，否则宿主在通知栈里重建控件。
+- 回调里不要回写属性值；返回 `Modify` 会请求宿主重新处理属性/滤镜。若运行中收到连续值通知，应合并同一轮请求，避免每个通知都触发重启。按钮动作需要独立保留其重启请求，不能被滑杆通知的合并逻辑吞掉。
 
 ## 4. 预览
 
-- 预览由宿主驱动。回调收到 `Exit` / `Restart` 时必须原样返回。
-- 绝不能发 `ProcessStateEnd`：宿主会把这次预览当成完成，改参数或取消预览会直接关闭对话框。
+- 预览由宿主驱动。`processProc` 返回 `Exit` 时结束本轮，返回 `Restart` 时重跑滤镜处理。
+- 官方 GaussBlur 的反汇编显示，`Start` 只在首轮调用；收到 `Restart` 后重跑处理循环，不重新调用 `Start`。稳定完成时才调用 `End`，并继续检查 `End` 返回的 `Continue` / `Restart` / `Exit`。
+- 参数回调可能在 `processProc(End)` 内重入。属性变更返回 `Modify` 可触发宿主重启；只在同一处理 pass 内合并重复滑杆通知，每次 `Restart` 开始新 pass 时重置合并状态。按钮通知需单独处理，避免被合并后延迟到宿主退出对话框才执行。
+- 在 `Continue` 阶段收到 `Exit` / `Restart` 时直接结束或重跑本轮，不要再补发 `End`，否则宿主可能把预览阶段当成确认完成。
 - 预览每次全量重算的性能要提前估：LightGrade 约 15–30 ms/百万像素（8 线程），4K 图约 0.2 s。
 
 ## 5. 像素读写
 
 - 用分块接口 `getBlockImageProc` 读、写同一函数直接改图层像素（Ben3Cutout / LightGrade 都走这条路径）。
+- 对大图逐块读入、处理并写回，临时像素缓冲按图块分配；通过 `setProgressTotalProc` / `setProgressDoneProc` 上报处理进度。
 - 整幅 `getBitmapProc` / `setBitmapProc` 在 CSP 6 上单次 2.5 s 以上，而且写回不一定生效，不要再用。
 - 每次分块访问校验 rect / rowBytes / channel index，越界只跳过该分块。
 - 有选区时只写选区内；图层类型不支持（CMYK、二值、矢量、文字、3D、调整层）直接失败，不改像素。
@@ -62,7 +65,7 @@
 | 打开滤镜 / 刷新属性时 BEX64、c0000005 | 没设 `setPropertyCallBackProc`，宿主调了空指针 |
 | 打开属性面板就崩（BEX64，日志只有 init） | 5.1.1.0 上开了 `setItemStoreValueProc`；关掉，参数在 `PropertyCallBack` 里缓存到插件 state |
 | 构建面板阶段宿主崩溃 | `PushButton` 没给 min/max |
-| 改参数或取消预览时对话框直接关闭 | 预览回调发了 `ProcessStateEnd` |
+| 参数通知或预览切换后滤镜提前完成 | 检查 `processProc` 的返回值；`Restart` 后重跑处理且不重复 `Start`，`Exit` 时结束当前处理，不要把它当作稳定完成 |
 | 启动弹「需要最新版 PAINT」 | `0x101` 返回 -1，或没写 `*status` / `*instance` |
 | 插件不加载、提示「只有最新版才能使用」 | 缺版本资源（5.1.2.0 / CELSYS），或没有导出 |
 | 栈溢出 0xC00000FD | 子类化了 CSP 主窗口 WndProc，见 `docs/reverse-engineering.md` |

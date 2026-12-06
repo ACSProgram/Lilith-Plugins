@@ -47,6 +47,8 @@ private:
     // 3D: 256^3 * 3，索引 ((r*256 + g)*256 + b)*3
     std::vector<uint8_t> table3d_;
     uint8_t table1d_[3][256] = {};
+    mutable uint8_t mixTable_[256 * 256] = {};
+    mutable float mixStrength_ = -1.f;
     // 输入 0..255 对应的网格坐标 [0, size-1]（逐通道，域可能不同）
     float grid_[3][256] = {};
     // 3D 表分配失败时的直算回退

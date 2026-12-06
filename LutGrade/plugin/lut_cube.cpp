@@ -316,6 +316,7 @@ bool CubeLut::LoadFile(const std::wstring& path, std::string* err) {
 
 bool LutApplier::Prepare(const CubeLut& lut, std::string* err) {
     ready_ = false;
+    mixStrength_ = -1.f;
     is3D_ = lut.is3D;
     size_ = lut.size;
     for (int c = 0; c < 3; c++) {
@@ -392,15 +393,14 @@ void LutApplier::ApplyRgba8(uint8_t* rgba, int width, int height, int stride,
     if (strength01 < 0.f) strength01 = 0.f;
     if (strength01 > 1.f) strength01 = 1.f;
 
-    // mix[ch][in][lut]
-    std::vector<uint8_t> mix((size_t)3 * 256 * 256);
-    for (int ch = 0; ch < 3; ch++) {
+    if (mixStrength_ != strength01) {
         for (int in = 0; in < 256; in++) {
             for (int lv = 0; lv < 256; lv++) {
                 float v = (float)in * (1.f - strength01) + (float)lv * strength01;
-                mix[((size_t)ch * 256 + (size_t)in) * 256 + (size_t)lv] = (uint8_t)ClampByte(v);
+                mixTable_[(size_t)in * 256 + (size_t)lv] = (uint8_t)ClampByte(v);
             }
         }
+        mixStrength_ = strength01;
     }
 
     const bool tableOk = !table3d_.empty();
@@ -447,15 +447,15 @@ void LutApplier::ApplyRgba8(uint8_t* rgba, int width, int height, int stride,
 
             if (gray) {
                 int in = px[0];
-                float r = mix[(size_t)0 * 65536 + (size_t)in * 256 + (size_t)lv[0]];
-                float g = mix[(size_t)1 * 65536 + (size_t)in * 256 + (size_t)lv[1]];
-                float b = mix[(size_t)2 * 65536 + (size_t)in * 256 + (size_t)lv[2]];
+                float r = mixTable_[(size_t)in * 256 + (size_t)lv[0]];
+                float g = mixTable_[(size_t)in * 256 + (size_t)lv[1]];
+                float b = mixTable_[(size_t)in * 256 + (size_t)lv[2]];
                 float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 px[0] = (uint8_t)ClampByte(y);
             } else {
-                px[0] = mix[(size_t)0 * 65536 + (size_t)px[0] * 256 + (size_t)lv[0]];
-                px[1] = mix[(size_t)1 * 65536 + (size_t)px[1] * 256 + (size_t)lv[1]];
-                px[2] = mix[(size_t)2 * 65536 + (size_t)px[2] * 256 + (size_t)lv[2]];
+                px[0] = mixTable_[(size_t)px[0] * 256 + (size_t)lv[0]];
+                px[1] = mixTable_[(size_t)px[1] * 256 + (size_t)lv[1]];
+                px[2] = mixTable_[(size_t)px[2] * 256 + (size_t)lv[2]];
             }
         }
     }
