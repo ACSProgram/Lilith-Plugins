@@ -11,8 +11,8 @@
 
 ## 0.1.1
 
-- 修打开面板即崩溃：去掉未验证的 String 路径控件和 PushButton，默认改为勾选框选文件（`uiMode=checkbox`）；路径始终存 state 与 `LutGrade.lastpath`，面板控件不再参与取值。
+- 修打开面板即崩溃：面板只用已验证控件——按钮改回真正的 `Decimal + PushButton`（照官方 Waveform 的写法），强度 `Decimal`；不再建 String 路径控件。
+- 修“选完文件后崩溃”：属性回调里不再回写属性值、不再返回 `Modify`，只改插件 state，避免宿主在通知栈里重建控件。
 - 滤镜名改为 `LUT 调色`，accessKey 传 0，去掉快捷键 G。
 - 关掉预览（`setCanPreviewProc(FALSE)`），与 BEN3 一致，排除面板阶段触发预览渲染。
-- 新增 `uiMode`（checkbox / full / button / safe）便于继续排查；`showErrorDialog` 默认改为 false（只写日志）。
-- 注：属性值类型使用 Boolean(Default) + Decimal，两者在现有滤镜链路已验证范围内。
+- 新增 `uiMode`（button / checkbox / full / safe）便于继续排查；`showErrorDialog` 默认改为 false（只写日志）。

@@ -39,10 +39,10 @@ build\plugin\LutGrade.json
 ## 用法
 
 1. 选中要调色的 RGB 或灰度栅格图层。
-2. 打开滤镜，勾上 `选择 LUT 文件…`，在弹出的系统文件框里选 `.cube`（勾选框会自动复位）。
+2. 打开滤镜，点 `选择 LUT 文件…`，在弹出的系统文件框里选 `.cube`。
 3. 调 `强度`（0–100%，默认 100%），确定。
 
-LUT 路径会记在 DLL 同目录的 `LutGrade.lastpath`，下次打开面板时按钮上会显示上次的文件名，直接确定即可复用。
+LUT 路径会记在 DLL 同目录的 `LutGrade.lastpath`，下次打开面板直接确定即可复用上次的 LUT。
 
 ### 快速验证
 
@@ -57,14 +57,14 @@ LUT 路径会记在 DLL 同目录的 `LutGrade.lastpath`，下次打开面板时
 
 | 参数 | 说明 |
 | --- | --- |
-| `选择 LUT 文件…` | 勾选即弹 Windows 文件对话框，只筛 `.cube`；勾完自动复位。 |
+| `选择 LUT 文件…` | 按钮，点击弹 Windows 文件对话框，只筛 `.cube`。 |
 | `强度` | 0–100%，LUT 结果与原图按比例混合。 |
 
 配置文件 `LutGrade.json`（和 DLL 同目录，改完重启 CSP）：
 
 | 字段 | 说明 |
 | --- | --- |
-| `uiMode` | 面板控件类型，见下表；默认 `checkbox`。 |
+| `uiMode` | 面板控件类型，见下表；默认 `button`。 |
 | `showErrorDialog` | 出错时是否弹提示框，默认 `false`（只写日志）。 |
 | `maxPixels` | 图层像素上限，默认 64000000（约 64MP）。超过直接拒绝，避免爆内存。 |
 
@@ -72,9 +72,9 @@ LUT 路径会记在 DLL 同目录的 `LutGrade.lastpath`，下次打开面板时
 
 | 值 | 面板内容 |
 | --- | --- |
-| `checkbox` | 勾选框选文件 + 强度（默认） |
-| `full` | 路径文本框 + 选择按钮 + 强度 |
-| `button` | 选择按钮 + 强度（不建字符串控件） |
+| `button` | 选择按钮 + 强度（默认；按钮为 Decimal + PushButton，与官方 Waveform 同款） |
+| `checkbox` | 勾选框选文件 + 强度（排查用） |
+| `full` | 路径文本框 + 选择按钮 + 强度（String 控件未验证，勿默认启用） |
 | `safe` | 只有强度；直接读 `LutGrade.lastpath` 里的路径 |
 
 ## 实现说明
