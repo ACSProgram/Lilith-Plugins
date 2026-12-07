@@ -1,6 +1,6 @@
 # AGENTS.md：CSP 插件单仓库规则
 
-仓库根 `F:\Programs\ClipStudioPaint\Plugins`，四个插件在同一个 git 仓库下统一管理：
+仓库根 `F:\Programs\ClipStudioPaint\Plugins`，五个插件在同一个 git 仓库下统一管理：
 
 | 目录 | 插件 |
 | --- | --- |
@@ -8,6 +8,7 @@
 | `ColorBridge` | CSP 内桥接：事件通道 + 主色读写 |
 | `LightGrade` | LR 风格调色滤镜 |
 | `LutGrade` | .cube LUT 调色滤镜 |
+| `MixGrade` | LR 混色器风格（6 固定色相带的色相/饱和度/明度） |
 
 本仓库由 agent 维护，但**提交频率要低**：一部分改进完成、验证通过后整理为一次提交，不逐条提交，也不让改动长期堆积。只有用户明确授权后才提交或改写提交记录。
 
@@ -29,7 +30,7 @@
 
 - 提交时机：一个完整的改进（代码 + 文档同步）完成并验证通过后提交一次；同主题改动合成一个 commit。
 - 不提交半成品，不把不相关主题塞进同一个 commit，不让未提交改动无限堆积；构建产物不混入。
-- 信息格式 `type(scope): 摘要`；type 取 `feat|fix|refactor|docs|chore|test`，scope 取插件名 `ben3|bridge|grade|lut` 或 `repo|docs|build`。
+- 信息格式 `type(scope): 摘要`；type 取 `feat|fix|refactor|docs|chore|test`，scope 取插件名 `ben3|bridge|grade|lut|mix` 或 `repo|docs|build`。
 - scope 判定：插件专属改动写插件名（Ben3Cutout 用 `ben3`），顶层共享文档与跨插件改动写 `repo`，纯文档层写 `docs`，构建脚本整理写 `build`；不写 `plugin`、`research` 这类目录名。
 - 摘要与正文一律中文，整句英文的提交视为不合格，改写成中文再入库。
 - 正文：摘要空一行后以 `- ` 列要点（改了什么、为什么），有验证时最后一行写 `验证：结论或数据`；含验证行不超过 5 行。
@@ -83,6 +84,17 @@
 - 面板控件只用已验证组合：`Decimal + Default`（强度）、`Decimal + PushButton`（按钮）、`Boolean + Default`（勾选）；`String` 控件宿主行为未验证，不要加回。
 - 属性回调不要回写属性值、不要返回 `Modify`，只改插件自己的 state。
 - 部署前确认 CSP 已退出；DLL 被占用时由用户自己关 CSP，不结束进程。
+
+### MixGrade
+
+- 构建：`build\compile.bat`（DLL）、`compile_test.bat`（自测）。
+- 改 `plugin/mixgrade_core.cpp` 必须先跑 `build\mixgrade_selftest.exe`；里面有整体 vs 分块逐字节一致用例，多线程和抖动原点都靠它兜底。
+- 分块读写用 `getBlockImageProc`，每块算完立刻 `updateDestinationOffscreenRect`；无选区且 RGBA 直排时走目标块原地快路径。
+- 每像素的色相权重、色相偏移、饱和度增益、曝光增益由运行参数预计算成色相表，不要退回逐像素 cos/sin/pow；表是线程本地缓存，参数变了才重建。
+- 大块按行摊到复用的工作线程池（对齐 LightGrade 的 `RowWorkerPool`）；小块（面积 < 16384 或行数 < 32）强制单线程，避免起线程反而变慢。
+- `GamutMapLinear` 对 1e-4 级越界只裁剪、不触发整颗去饱和；表插值会把贴顶点像素带到阈值附近，硬阈值会造成亮度跳变。
+- `setItemStoreValueProc` 不要调用（5.1.1.0 上崩属性面板）；参数在 `ProcessStateStart` 之后读，回调里不读写属性值。
+- 日志：`%LOCALAPPDATA%\Lilith-MixGrade.log`。
 
 ## 6. 环境
 

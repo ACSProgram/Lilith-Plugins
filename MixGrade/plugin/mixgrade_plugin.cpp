@@ -435,6 +435,38 @@ static void RunFilterOnce(PluginState* st, TriglavPlugInServer* server, TriglavP
             return;
         }
 
+        // 无选区且源/目标都是 RGBA 直排时，直接把源块整段拷进目标块就地处理，
+        // 省掉一次 gather/scatter。选区、灰度、通道重排仍走下面的中间缓冲路径。
+        const bool directRgba = !hasSelection && srcPixelBytes == 4 && dstPixelBytes == 4 &&
+            cr == 0 && cg == 1 && cb == 2 && dcr == 0 && dcg == 1 && dcb == 2;
+        if (directRgba) {
+            size_t copyBytes = (size_t)(ir.r - ir.l) * 4u;
+            for (int y = ir.t; y < ir.b; y++) {
+                const uint8_t* sourceRow = (const uint8_t*)srcAddr + (size_t)(y - blk.t) * (size_t)srcRowBytes;
+                uint8_t* destinationRow = (uint8_t*)dstAddr + (size_t)(y - blk.t) * (size_t)dstRowBytes;
+                std::memcpy(destinationRow + (size_t)(ir.l - blk.l) * 4u,
+                            sourceRow + (size_t)(ir.l - blk.l) * 4u, copyBytes);
+            }
+
+            uint8_t* destinationPixels = (uint8_t*)dstAddr +
+                (size_t)(ir.t - blk.t) * (size_t)dstRowBytes + (size_t)(ir.l - blk.l) * 4u;
+            std::string err;
+            if (!MixerApplyRgba8(destinationPixels, ir.r - ir.l, ir.b - ir.t, (int)dstRowBytes,
+                                 params, &err, ir.l, ir.t)) {
+                Fail(st, L"混色器计算失败");
+                LogLine("block mix failed: %s", err.c_str());
+                return;
+            }
+
+            if (frr->updateDestinationOffscreenRectProc) {
+                TriglavPlugInRect updateRect = ToSdk(ir);
+                frr->updateDestinationOffscreenRectProc(host, &updateRect);
+            }
+            done++;
+            if (frr->setProgressDoneProc) frr->setProgressDoneProc(host, (TriglavPlugInInt)done);
+            continue;
+        }
+
         void* selectionAddr = nullptr;
         TriglavPlugInInt selectionRowBytes = 0, selectionPixelBytes = 0;
         TriglavPlugInRect selectionSdkRect = {};
@@ -445,8 +477,9 @@ static void RunFilterOnce(PluginState* st, TriglavPlugInServer* server, TriglavP
             selectionAddr = nullptr;
         }
         RectI selectionRect = selectionAddr ? FromSdk(selectionSdkRect) : RectI{ 0, 0, 0, 0 };
-        if (selectionAddr && (long long)(std::min)(ir.r, selectionRect.r) - blk.l >
-                                 selectionRowBytes / selectionPixelBytes) {
+        if (selectionAddr && (Empty(selectionRect) ||
+            (long long)(std::min)(ir.r, selectionRect.r) - blk.l >
+                                 selectionRowBytes / selectionPixelBytes)) {
             selectionAddr = nullptr;
             selectionRect = { 0, 0, 0, 0 };
         }
