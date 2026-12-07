@@ -3,8 +3,8 @@
 #pragma code_page(65001)
 
 1 VERSIONINFO
-FILEVERSION 0,4,3,0
-PRODUCTVERSION 0,4,3,0
+FILEVERSION 0,5,2,0
+PRODUCTVERSION 0,5,2,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Lilith"
             VALUE "FileDescription", "LightGrade Filter"
-            VALUE "FileVersion", "0.4.3.0"
+            VALUE "FileVersion", "0.5.2.0"
             VALUE "InternalName", "LightGrade"
             VALUE "OriginalFilename", "LightGrade.dll"
             VALUE "ProductName", "LightGrade"
-            VALUE "ProductVersion", "0.4.3.0"
+            VALUE "ProductVersion", "0.5.2.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -34,22 +34,19 @@ STRINGTABLE
 BEGIN
     101 "Lilith"
     102 "调色（LR 风格）"
-    103 "配置文件"
-    104 "色温"
-    105 "色调"
-    106 "曝光度"
-    107 "对比度"
-    108 "高光"
-    109 "阴影"
-    110 "白色色阶"
-    111 "黑色色阶"
-    112 "纹理"
-    113 "清晰度"
-    114 "去朦胧"
-    115 "鲜艳度"
-    116 "饱和度"
-    117 "颜色"
-    118 "中性"
-    119 "人像"
-    120 "平坦"
+    103 "亮度"
+    104 "对比度"
+    105 "曝光度"
+    106 "高光"
+    107 "阴影"
+    108 "白色色阶"
+    109 "黑色色阶"
+    110 "色调"
+    111 "色温"
+    112 "饱和度"
+    113 "鲜艳度"
+    114 "纹理"
+    115 "清晰度"
+    116 "去朦胧"
+    117 "复位"
 END

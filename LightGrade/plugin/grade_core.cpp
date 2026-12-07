@@ -5,6 +5,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <condition_variable>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -13,6 +18,118 @@ namespace {
 inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 inline int   Clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 inline float Sqr(float v) { return v * v; }
+
+struct ProgressState {
+    GradeProgressCallback callback;
+    void* context;
+    int lastDone = 0;
+};
+
+// 让宿主每块调用复用同一组工作线程，避免逐块创建和销毁 std::thread。
+class RowWorkerPool {
+public:
+    RowWorkerPool() {
+        int count = (int)std::thread::hardware_concurrency();
+        if (count < 2) return;
+        if (count > 8) count = 8;
+        try {
+            workers_.reserve((size_t)count - 1);
+            for (int i = 1; i < count; i++) workers_.emplace_back([this, i] { Worker(i); });
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stopping_ = true;
+                ++generation_;
+            }
+            workAvailable_.notify_all();
+            for (std::thread& worker : workers_)
+                if (worker.joinable()) worker.join();
+            workers_.clear();
+        }
+    }
+
+    ~RowWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+            ++generation_;
+        }
+        workAvailable_.notify_all();
+        for (std::thread& worker : workers_) worker.join();
+    }
+
+    void Run(int yFrom, int yTo, int threadCount,
+             const std::function<void(int, int)>& processRows) {
+        if (threadCount <= 1 || workers_.empty()) {
+            processRows(yFrom, yTo);
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            yFrom_ = yFrom;
+            yTo_ = yTo;
+            threadCount_ = (std::min)(threadCount, (int)workers_.size() + 1);
+            processRows_ = &processRows;
+            pendingWorkers_ = threadCount_ - 1;
+            ++generation_;
+        }
+        workAvailable_.notify_all();
+
+        int split = yFrom + (yTo - yFrom) / threadCount_;
+        processRows(yFrom, split);
+
+        std::unique_lock<std::mutex> lock(mutex_);
+        workFinished_.wait(lock, [this] { return pendingWorkers_ == 0; });
+        processRows_ = nullptr;
+    }
+
+private:
+    void Worker(int index) {
+        size_t observedGeneration = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            workAvailable_.wait(lock, [this, observedGeneration] {
+                return stopping_ || generation_ != observedGeneration;
+            });
+            if (stopping_) return;
+            observedGeneration = generation_;
+            int threadCount = threadCount_;
+            if (index >= threadCount) continue;
+            int yFrom = yFrom_ + (yTo_ - yFrom_) * index / threadCount;
+            int yTo = yFrom_ + (yTo_ - yFrom_) * (index + 1) / threadCount;
+            const std::function<void(int, int)>* processRows = processRows_;
+            lock.unlock();
+            (*processRows)(yFrom, yTo);
+            lock.lock();
+            if (--pendingWorkers_ == 0) workFinished_.notify_one();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable workAvailable_;
+    std::condition_variable workFinished_;
+    std::vector<std::thread> workers_;
+    const std::function<void(int, int)>* processRows_ = nullptr;
+    int yFrom_ = 0;
+    int yTo_ = 0;
+    int threadCount_ = 1;
+    int pendingWorkers_ = 0;
+    size_t generation_ = 0;
+    bool stopping_ = false;
+};
+
+RowWorkerPool& GetRowWorkerPool() {
+    static thread_local RowWorkerPool pool;
+    return pool;
+}
+
+bool ForwardProgress(int done, int total, void* context) {
+    ProgressState* state = (ProgressState*)context;
+    if (done <= state->lastDone) return true;
+    state->lastDone = done;
+    return !state->callback || state->callback(done, total, state->context);
+}
 
 inline float SmoothStep(float a, float b, float x) {
     if (b <= a) return x >= b ? 1.f : 0.f;
@@ -176,6 +293,8 @@ inline float Log2Lum(float y) {
 // 全局曲线：曝光 / 对比度 / 白阶 / 黑阶
 float GlobalTone(float v, const GradeParams& p) {
     float v0 = v + p.exposure;
+    float midtoneWeight = std::exp(-Sqr(v0 / 3.5f));
+    v0 += p.brightness * 0.01f * 1.5f * midtoneWeight;
     float c = p.contrast * 0.01f;
     v0 += c * 1.5f * std::tanh(v0 / 2.8f);
 
@@ -221,12 +340,68 @@ void BuildToneLut(const GradeParams& p, std::vector<float>& gLut, std::vector<fl
     }
 }
 
+// 同一处理轮的多个宿主块共用白平衡增益和色调曲线缓存。
+struct PreparedTone {
+    GradeParams params{};
+    float whiteBalance[3] = {};
+    std::vector<float> globalLut;
+    std::vector<float> localLut;
+    std::vector<float> globalRatioLut;
+    bool ready = false;
+};
+
+bool SameParams(const GradeParams& a, const GradeParams& b) {
+    return a.brightness == b.brightness && a.contrast == b.contrast && a.exposure == b.exposure &&
+        a.highlights == b.highlights && a.shadows == b.shadows && a.whites == b.whites &&
+        a.blacks == b.blacks && a.temp == b.temp && a.tint == b.tint &&
+        a.saturation == b.saturation && a.vibrance == b.vibrance && a.texture == b.texture &&
+        a.clarity == b.clarity && a.dehaze == b.dehaze;
+}
+
+PreparedTone& GetPreparedTone(const GradeParams& params) {
+    static thread_local PreparedTone prepared;
+    if (!prepared.ready || !SameParams(prepared.params, params)) {
+        prepared.params = params;
+        WhiteBalanceGains(params.temp, params.tint, prepared.whiteBalance);
+        BuildToneLut(params, prepared.globalLut, prepared.localLut);
+        prepared.globalRatioLut.clear();
+        prepared.ready = true;
+    }
+    return prepared;
+}
+
 inline float EvalLut(const std::vector<float>& lut, float v) {
     float f = Clampf((v - kLogMin) / (kLogMax - kLogMin), 0.f, 1.f) * (float)kLogLutN;
     int i = (int)f;
     if (i >= kLogLutN) return lut[kLogLutN];
     float t = f - (float)i;
     return lut[i] * (1.f - t) + lut[i + 1] * t;
+}
+
+constexpr int kGlobalRatioLutSize = 65536;
+constexpr float kGlobalRatioLutMaxY = 2.0f;
+
+void BuildGlobalRatioLut(const std::vector<float>& globalTone, std::vector<float>& ratioLut) {
+    try {
+        ratioLut.resize(kGlobalRatioLutSize);
+    } catch (const std::bad_alloc&) {
+        ratioLut.clear();
+        return;
+    }
+    for (int i = 0; i < kGlobalRatioLutSize; i++) {
+        float y = kGlobalRatioLutMaxY * (float)i / (float)(kGlobalRatioLutSize - 1);
+        float v = Log2Lum(y);
+        float adjusted = EvalLut(globalTone, v);
+        ratioLut[i] = std::exp2(Clampf(adjusted - v, -4.f, 4.f));
+    }
+}
+
+float SampleGlobalRatioLut(const std::vector<float>& ratioLut, float y) {
+    float f = Clampf(y / kGlobalRatioLutMaxY, 0.f, 1.f) * (float)(kGlobalRatioLutSize - 1);
+    int i = (int)f;
+    if (i >= kGlobalRatioLutSize - 1) return ratioLut.back();
+    float t = f - (float)i;
+    return ratioLut[i] * (1.f - t) + ratioLut[i + 1] * t;
 }
 
 // -----------------------------------------------------------------------------
@@ -250,7 +425,43 @@ void Down2(const std::vector<float>& in, int w, int h,
     }
 }
 
-void BoxBlurH(const float* in, float* out, int w, int h, int r) {
+bool BuildInitialLogPlane(const uint8_t* pixels, int width, int height, int stride,
+                          const float gains[3], std::vector<float>& out, int& outWidth, int& outHeight,
+                          GradeProgressCallback progress, void* progressContext) {
+    outWidth = width / 2 + width % 2;
+    outHeight = height / 2 + height % 2;
+    out.assign((size_t)outWidth * (size_t)outHeight, 0.f);
+    for (int y = 0; y < outHeight; y++) {
+        int y0 = y * 2;
+        int y1 = (std::min)(y0 + 1, height - 1);
+        const uint8_t* row0 = pixels + (size_t)y0 * stride;
+        const uint8_t* row1 = pixels + (size_t)y1 * stride;
+        for (int x = 0; x < outWidth; x++) {
+            int x0 = x * 2;
+            int x1 = (std::min)(x0 + 1, width - 1);
+            float sum = 0.f;
+            const int xs[4] = { x0, x1, x0, x1 };
+            const uint8_t* rows[4] = { row0, row0, row1, row1 };
+            for (int i = 0; i < 4; i++) {
+                const uint8_t* q = rows[i] + (size_t)xs[i] * 4;
+                float r = g_srgbDecode[q[0]] * gains[0];
+                float g = g_srgbDecode[q[1]] * gains[1];
+                float b = g_srgbDecode[q[2]] * gains[2];
+                sum += Log2Lum(0.2126f * r + 0.7152f * g + 0.0722f * b);
+            }
+            out[(size_t)y * outWidth + x] = sum * 0.25f;
+        }
+        if (progress && ((y + 1) % 128 == 0 || y + 1 == outHeight)) {
+            int done = (int)((long long)(y + 1) * 100 / outHeight);
+            if (!progress(done, 1000, progressContext)) return false;
+        }
+    }
+    return true;
+}
+
+bool BoxBlurH(const float* in, float* out, int w, int h, int r,
+              GradeProgressCallback progress, void* progressContext,
+              int progressStart, int progressSpan) {
     int win = 2 * r + 1;
     float inv = 1.f / (float)win;
     for (int y = 0; y < h; y++) {
@@ -261,10 +472,17 @@ void BoxBlurH(const float* in, float* out, int w, int h, int r) {
             out[(size_t)y * w + x] = sum * inv;
             sum += row[Clampi(x + r + 1, 0, w - 1)] - row[Clampi(x - r, 0, w - 1)];
         }
+        if (progress && ((y + 1) % 128 == 0 || y + 1 == h)) {
+            int done = progressStart + (int)((long long)(y + 1) * progressSpan / h);
+            if (!progress(done, 1000, progressContext)) return false;
+        }
     }
+    return true;
 }
 
-void BoxBlurV(const float* in, float* out, int w, int h, int r) {
+bool BoxBlurV(const float* in, float* out, int w, int h, int r,
+              GradeProgressCallback progress, void* progressContext,
+              int progressStart, int progressSpan) {
     int win = 2 * r + 1;
     float inv = 1.f / (float)win;
     for (int x = 0; x < w; x++) {
@@ -275,14 +493,25 @@ void BoxBlurV(const float* in, float* out, int w, int h, int r) {
             sum += in[(size_t)Clampi(y + r + 1, 0, h - 1) * w + x]
                  - in[(size_t)Clampi(y - r, 0, h - 1) * w + x];
         }
+        if (progress && ((x + 1) % 128 == 0 || x + 1 == w)) {
+            int done = progressStart + (int)((long long)(x + 1) * progressSpan / w);
+            if (!progress(done, 1000, progressContext)) return false;
+        }
     }
+    return true;
 }
 
-void BlurPlane(std::vector<float>& p, int w, int h, int r) {
-    if (r < 1 || w < 2 || h < 2) return;
+bool BlurPlane(std::vector<float>& p, int w, int h, int r,
+               GradeProgressCallback progress, void* progressContext,
+               int progressStart, int progressSpan) {
+    if (r < 1 || w < 2 || h < 2) return true;
     std::vector<float> tmp(p.size());
-    BoxBlurH(p.data(), tmp.data(), w, h, r);
-    BoxBlurV(tmp.data(), p.data(), w, h, r);
+    int horizontalSpan = progressSpan / 2;
+    if (!BoxBlurH(p.data(), tmp.data(), w, h, r, progress, progressContext,
+                  progressStart, horizontalSpan)) return false;
+    if (!BoxBlurV(tmp.data(), p.data(), w, h, r, progress, progressContext,
+                  progressStart + horizontalSpan, progressSpan - horizontalSpan)) return false;
+    return true;
 }
 
 float SamplePlane(const std::vector<float>& p, int pw, int ph, float u, float v) {
@@ -371,7 +600,7 @@ bool BuildHazeMap(const uint8_t* px, int w, int h, int stride,
 // -----------------------------------------------------------------------------
 
 bool AllNeutral(const GradeParams& p) {
-    return p.profile < 2
+    return std::fabs(p.brightness) < 0.01f
         && std::fabs(p.temp) < 0.01f && std::fabs(p.tint) < 0.01f
         && std::fabs(p.exposure) < 0.001f && std::fabs(p.contrast) < 0.01f
         && std::fabs(p.highlights) < 0.01f && std::fabs(p.shadows) < 0.01f
@@ -381,79 +610,96 @@ bool AllNeutral(const GradeParams& p) {
         && std::fabs(p.saturation) < 0.01f;
 }
 
-GradeParams ApplyProfile(const GradeParams& in) {
-    GradeParams p = in;
-    switch (p.profile) {
-        case 2: // 人像
-            p.contrast -= 5.f;
-            p.shadows += 6.f;
-            p.saturation -= 4.f;
-            p.vibrance += 2.f;
-            break;
-        case 3: // 平坦
-            p.contrast -= 20.f;
-            p.blacks += 8.f;
-            p.saturation -= 6.f;
-            p.texture -= 10.f;
-            break;
-        default:
-            break;
-    }
-    return p;
-}
-
 } // namespace
 
 bool GradeRgba8(uint8_t* pixels, int width, int height, int strideBytes,
-                const GradeParams& inParams, std::string* error) {
+                const GradeParams& p, std::string* error,
+                GradeProgressCallback progress, void* progressContext,
+                int originX, int originY, bool allowParallel, bool useToneRatioTable) {
     if (error) error->clear();
-    if (!pixels || width <= 0 || height <= 0 || strideBytes < width * 4) {
+    if (!pixels || width <= 0 || width > (std::numeric_limits<int>::max)() / 4 ||
+        height <= 0 || strideBytes < width * 4) {
         if (error) *error = "invalid buffer";
         return false;
     }
 
     EnsureSrgbLut();
 
-    GradeParams p = ApplyProfile(inParams);
-    if (AllNeutral(p)) return true;
-
-    const size_t W = (size_t)width;
-    const size_t H = (size_t)height;
-    const int minDim = (std::min)(width, height);
-
-    float wbg[3];
-    WhiteBalanceGains(p.temp, p.tint, wbg);
-
-    // 1) 线性化 + 白平衡 + 亮度（log2 域）
-    std::vector<float> v((size_t)W * H);
-    for (int y = 0; y < height; y++) {
-        const uint8_t* row = pixels + (size_t)y * strideBytes;
-        for (int x = 0; x < width; x++) {
-            const uint8_t* q = row + (size_t)x * 4;
-            float R = g_srgbDecode[q[0]] * wbg[0];
-            float G = g_srgbDecode[q[1]] * wbg[1];
-            float B = g_srgbDecode[q[2]] * wbg[2];
-            float Y = 0.2126f * R + 0.7152f * G + 0.0722f * B;
-            v[(size_t)y * width + x] = Log2Lum(Y);
+    ProgressState progressState{ progress, progressContext };
+    if (AllNeutral(p)) {
+        if (!ForwardProgress(1000, 1000, &progressState)) {
+            if (error) *error = "processing cancelled";
+            return false;
         }
+        return true;
     }
 
-    // 2) 金字塔：1/2 -> 1/4 -> 1/8
+    const int minDim = (std::min)(width, height);
+
+    PreparedTone& tone = GetPreparedTone(p);
+    const float* wbg = tone.whiteBalance;
+
+    const int chunkCount = (height - 1) / kGradeRowsPerChunk + 1;
+    const int progressTotal = 1000;
+    auto reportProgress = [&](int done) {
+        if (!ForwardProgress(done, progressTotal, &progressState)) {
+            if (error) *error = "processing cancelled";
+            return false;
+        }
+        return true;
+    };
+
+    // 仅局部调节需要低频亮度金字塔。全局颜色/影调调整可直接进入合成，
+    // 避免在清晰度、纹理、高光、阴影均为零时先扫描并模糊整幅图。
+    const bool useTexture = std::fabs(p.texture) > 0.01f;
+    const bool useClarity = std::fabs(p.clarity) > 0.01f;
+    const bool useLocalTone = std::fabs(p.highlights) > 0.01f || std::fabs(p.shadows) > 0.01f;
+    const bool usePyramid = useTexture || useClarity || useLocalTone;
+    bool useGlobalRatio = useToneRatioTable && !usePyramid && std::fabs(p.dehaze) <= 0.5f;
+
     std::vector<float> B1, B2, B3;
-    int w1 = 0, h1 = 0, w2 = 0, h2 = 0, w3 = 0, h3 = 0;
+    int w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+    int w3 = (((width + 1) / 2 + 1) / 2 + 1) / 2;
+    int h3 = (((height + 1) / 2 + 1) / 2 + 1) / 2;
+    if (usePyramid) {
+        // 1) 直接从源像素构建 1/2 对数亮度平面，避免额外保留整幅全分辨率 float 图。
+        if (!BuildInitialLogPlane(pixels, width, height, strideBytes, wbg, B1, w1, h1,
+                                  ForwardProgress, &progressState)) {
+            if (error) *error = "processing cancelled";
+            return false;
+        }
+        if (!reportProgress(100)) return false;
+        if (!BlurPlane(B1, w1, h1, (std::max)(1, (int)std::lround((float)minDim * 0.00075f)),
+                       ForwardProgress, &progressState, 101, 99)) {
+            if (error) *error = "processing cancelled";
+            return false;
+        }
+        if (!reportProgress(200)) return false;
 
-    Down2(v, width, height, B1, w1, h1);
-    BlurPlane(B1, w1, h1, (std::max)(1, (int)std::lround((float)minDim * 0.00075f)));
+        Down2(B1, w1, h1, B2, w2, h2);
+        if (!BlurPlane(B2, w2, h2, (std::max)(1, (int)std::lround((float)minDim * 0.00125f)),
+                       ForwardProgress, &progressState, 201, 99)) {
+            if (error) *error = "processing cancelled";
+            return false;
+        }
+        if (!reportProgress(300)) return false;
 
-    Down2(B1, w1, h1, B2, w2, h2);
-    BlurPlane(B2, w2, h2, (std::max)(1, (int)std::lround((float)minDim * 0.00125f)));
-
-    Down2(B2, w2, h2, B3, w3, h3);
-    BlurPlane(B3, w3, h3, (std::max)(1, (int)std::lround((float)minDim * 0.0025f)));
+        Down2(B2, w2, h2, B3, w3, h3);
+        if (!BlurPlane(B3, w3, h3, (std::max)(1, (int)std::lround((float)minDim * 0.0025f)),
+                       ForwardProgress, &progressState, 301, 99)) {
+            if (error) *error = "processing cancelled";
+            return false;
+        }
+    }
+    if (!reportProgress(400)) return false;
 
     // 3) 曲线
-    std::vector<float> gLut, lLut;
-    BuildToneLut(p, gLut, lLut);
+    const std::vector<float>& gLut = tone.globalLut;
+    const std::vector<float>& lLut = tone.localLut;
+    if (useGlobalRatio && tone.globalRatioLut.empty()) {
+        BuildGlobalRatioLut(gLut, tone.globalRatioLut);
+        useGlobalRatio = !tone.globalRatioLut.empty();
+    }
 
     // 4) 去朦胧
     HazeMap haze;
@@ -463,6 +709,7 @@ bool GradeRgba8(uint8_t* pixels, int width, int height, int strideBytes,
                                std::fabs(p.dehaze) * 0.01f, haze);
     }
     float hazeStrength = Clampf(p.dehaze * 0.01f, -1.f, 1.f);
+    if (!reportProgress(500)) return false;
 
     // 5) 逐像素合成
     const float texK = p.texture * 0.01f * 2.5f;
@@ -481,34 +728,39 @@ bool GradeRgba8(uint8_t* pixels, int width, int height, int strideBytes,
     for (int y = yFrom; y < yTo; y++) {
         uint8_t* row = pixels + (size_t)y * strideBytes;
         for (int x = 0; x < width; x++) {
-            float vv = v[(size_t)y * width + x];
-
-            float base = SamplePlane(B3, w3, h3,
-                                     ((float)x + 0.5f) * (float)w3 / (float)width - 0.5f,
-                                     ((float)y + 0.5f) * (float)h3 / (float)height - 0.5f);
-            float v1s = SamplePlane(B1, w1, h1,
-                                    ((float)x + 0.5f) * (float)w1 / (float)width - 0.5f,
-                                    ((float)y + 0.5f) * (float)h1 / (float)height - 0.5f);
-            float v2s = SamplePlane(B2, w2, h2,
-                                    ((float)x + 0.5f) * (float)w2 / (float)width - 0.5f,
-                                    ((float)y + 0.5f) * (float)h2 / (float)height - 0.5f);
-
-            float vt = EvalLut(gLut, vv) + EvalLut(lLut, base);
-
-            if (clarK != 0.f) {
-                float midw = 1.f / (1.f + Sqr(Sqr(vv * 0.45f)));
-                vt += clarK * midw * SoftClip(v2s - base);
-            }
-            if (texK != 0.f) {
-                vt += texK * SoftClip(vv - v1s);
-            }
-
-            float ratio = std::exp2(Clampf(vt - vv, -4.f, 4.f));
-
             uint8_t* q = row + (size_t)x * 4;
             float R = g_srgbDecode[q[0]] * wbg[0];
             float G = g_srgbDecode[q[1]] * wbg[1];
             float B = g_srgbDecode[q[2]] * wbg[2];
+            float inputLum = 0.2126f * R + 0.7152f * G + 0.0722f * B;
+            float ratio;
+            if (useGlobalRatio) {
+                ratio = SampleGlobalRatioLut(tone.globalRatioLut, inputLum);
+            } else {
+                float vv = Log2Lum(inputLum);
+                float vt = EvalLut(gLut, vv);
+                if (useLocalTone || useClarity) {
+                    float base = SamplePlane(B3, w3, h3,
+                                             ((float)x + 0.5f) * (float)w3 / (float)width - 0.5f,
+                                             ((float)y + 0.5f) * (float)h3 / (float)height - 0.5f);
+                    if (useLocalTone) vt += EvalLut(lLut, base);
+                    if (useClarity) {
+                        float v2s = SamplePlane(B2, w2, h2,
+                                                ((float)x + 0.5f) * (float)w2 / (float)width - 0.5f,
+                                                ((float)y + 0.5f) * (float)h2 / (float)height - 0.5f);
+                        float midw = 1.f / (1.f + Sqr(Sqr(vv * 0.45f)));
+                        vt += clarK * midw * SoftClip(v2s - base);
+                    }
+                }
+
+                if (texK != 0.f) {
+                    float v1s = SamplePlane(B1, w1, h1,
+                                            ((float)x + 0.5f) * (float)w1 / (float)width - 0.5f,
+                                            ((float)y + 0.5f) * (float)h1 / (float)height - 0.5f);
+                    vt += texK * SoftClip(vv - v1s);
+                }
+                ratio = std::exp2(Clampf(vt - vv, -4.f, 4.f));
+            }
 
             if (useHaze) {
                 float t = SamplePlane(haze.t, haze.w, haze.h,
@@ -555,7 +807,9 @@ bool GradeRgba8(uint8_t* pixels, int width, int height, int strideBytes,
                 }
             }
 
-            float dith = (kBayer[(y & 3) * 4 + (x & 3)] - 7.5f) / 15.f * (1.f / 255.f);
+            int patternX = (x + (originX & 3)) & 3;
+            int patternY = (y + (originY & 3)) & 3;
+            float dith = (kBayer[patternY * 4 + patternX] - 7.5f) / 15.f * (1.f / 255.f);
             int r8 = (int)std::lround(SrgbEncodeLut(R) * 255.f + dith);
             int g8 = (int)std::lround(SrgbEncodeLut(G) * 255.f + dith);
             int b8 = (int)std::lround(SrgbEncodeLut(B) * 255.f + dith);
@@ -571,16 +825,23 @@ bool GradeRgba8(uint8_t* pixels, int width, int height, int strideBytes,
     int nt = (int)std::thread::hardware_concurrency();
     if (nt < 1) nt = 1;
     if (nt > 8) nt = 8;
-    if (height < 128 || (long long)width * (long long)height < 260000LL) nt = 1;
-    if (nt == 1) {
-        processBand(0, height);
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve((size_t)nt - 1);
-        for (int i = 1; i < nt; i++)
-            workers.emplace_back(processBand, height * i / nt, height * (i + 1) / nt);
-        processBand(0, height / nt);
-        for (auto& th : workers) th.join();
+    if (!allowParallel) nt = 1;
+    int usefulThreads = (int)(std::min)((long long)nt, (long long)width * height / 16384LL);
+    if (usefulThreads < 1) usefulThreads = 1;
+    if (usefulThreads < nt) nt = usefulThreads;
+    int rowThreads = height / 32;
+    if (rowThreads < 1) rowThreads = 1;
+    if (rowThreads < nt) nt = rowThreads;
+    for (int chunk = 0; chunk < chunkCount; chunk++) {
+        int yFrom = chunk * kGradeRowsPerChunk;
+        int yTo = (std::min)(yFrom + kGradeRowsPerChunk, height);
+        if (nt == 1 || yTo - yFrom < nt * 16) {
+            processBand(yFrom, yTo);
+        } else {
+            GetRowWorkerPool().Run(yFrom, yTo, nt, processBand);
+        }
+        int done = 500 + (int)((long long)(chunk + 1) * 500 / chunkCount);
+        if (!reportProgress(done)) return false;
     }
 
     return true;

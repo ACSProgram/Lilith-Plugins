@@ -1,6 +1,7 @@
 // LightGrade 离线自测：不启动 CSP，直接跑核心管线。
 #include "grade_core.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -125,6 +126,24 @@ static bool RunCase(const std::vector<uint8_t>& in, int w, int h,
     return ok;
 }
 
+struct ProgressCheck { int done = 0; int total = 0; int firstDone = 0; bool ordered = true; };
+
+static bool CheckProgress(int done, int total, void* context) {
+    ProgressCheck* check = (ProgressCheck*)context;
+    if (total != 1000 || done <= check->done || (check->total && check->total != total))
+        check->ordered = false;
+    if (check->firstDone == 0) check->firstDone = done;
+    check->done = done;
+    check->total = total;
+    return true;
+}
+
+static bool CancelOnSecondProgress(int, int, void* context) {
+    int* calls = (int*)context;
+    (*calls)++;
+    return *calls < 2;
+}
+
 int main() {
     int w = 1200, h = 800;
     std::vector<uint8_t> src = MakeImage(w, h);
@@ -156,7 +175,129 @@ int main() {
         if (ratio < 1.7f || ratio > 2.3f) fails++;
     }
 
-    // 3) 阴影 +100：暗部抬升，亮部基本不动
+    // 3) 亮度 +100：中间调提升，并在预处理与 256 行块合成期间报告进度
+    {
+        GradeParams p; p.brightness = 100.0f;
+        out = src;
+        ProgressCheck progress;
+        std::string err;
+        bool ok = GradeRgba8(out.data(), w, h, w * 4, p, &err, CheckProgress, &progress);
+        float y0 = MeanY(src.data(), w, h, 0, w / 2);
+        float y1 = MeanY(out.data(), w, h, 0, w / 2);
+        printf("[brightness +100] dark-mid Y %.5f -> %.5f, progress %d/%d\n",
+               y0, y1, progress.done, progress.total);
+        if (!ok || y1 <= y0 || !progress.ordered || progress.firstDone != 400 || progress.done != 1000) fails++;
+
+        out = src;
+        int cancelCalls = 0;
+        err.clear();
+        bool completed = GradeRgba8(out.data(), w, h, w * 4, p, &err,
+                                    CancelOnSecondProgress, &cancelCalls);
+        if (completed || cancelCalls != 2 || err != "processing cancelled") fails++;
+    }
+
+    // 4) 全局调色逐块计算与整幅计算一致，且 Bayer 抖动相位跨块连续。
+    {
+        GradeParams p;
+        p.brightness = 21.f; p.contrast = -13.f; p.exposure = 0.31f;
+        p.tint = -7.f; p.temp = 12.f; p.saturation = 9.f; p.vibrance = 17.f;
+        int benchWidth = 2048, benchHeight = 1024;
+        std::vector<uint8_t> benchSource = MakeImage(benchWidth, benchHeight);
+        std::vector<uint8_t> whole = benchSource;
+        std::vector<uint8_t> tiled = benchSource;
+        std::vector<uint8_t> direct = benchSource;
+        std::vector<uint8_t> exact = benchSource;
+        std::string err;
+        auto wholeStart = std::chrono::steady_clock::now();
+        if (!GradeRgba8(whole.data(), benchWidth, benchHeight, benchWidth * 4, p, &err)) fails++;
+        double wholeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wholeStart).count();
+        auto tileStart = std::chrono::steady_clock::now();
+        for (int y0 = 0; y0 < benchHeight; y0 += 256) {
+            int tileHeight = (std::min)(256, benchHeight - y0);
+            for (int x0 = 0; x0 < benchWidth; x0 += 512) {
+                int tileWidth = (std::min)(512, benchWidth - x0);
+                size_t rowBytes = (size_t)tileWidth * 4u;
+                std::vector<uint8_t> tile(rowBytes * (size_t)tileHeight);
+                for (int y = 0; y < tileHeight; y++) {
+                    const uint8_t* sourceRow = benchSource.data() + ((size_t)(y0 + y) * benchWidth + x0) * 4u;
+                    memcpy(tile.data() + (size_t)y * rowBytes, sourceRow, rowBytes);
+                }
+                if (!GradeRgba8(tile.data(), tileWidth, tileHeight, (int)rowBytes, p, &err,
+                                nullptr, nullptr, x0, y0)) fails++;
+                for (int y = 0; y < tileHeight; y++) {
+                    uint8_t* destinationRow = tiled.data() + ((size_t)(y0 + y) * benchWidth + x0) * 4u;
+                    memcpy(destinationRow, tile.data() + (size_t)y * rowBytes, rowBytes);
+                }
+            }
+        }
+        int diff = 0;
+        for (size_t i = 0; i < whole.size(); i++) if (whole[i] != tiled[i]) diff++;
+        double tileMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tileStart).count();
+        auto directStart = std::chrono::steady_clock::now();
+        for (int y0 = 0; y0 < benchHeight; y0 += 256) {
+            int tileHeight = (std::min)(256, benchHeight - y0);
+            for (int x0 = 0; x0 < benchWidth; x0 += 512) {
+                int tileWidth = (std::min)(512, benchWidth - x0);
+                size_t rowBytes = (size_t)tileWidth * 4u;
+                for (int y = 0; y < tileHeight; y++) {
+                    const uint8_t* sourceRow = benchSource.data() + ((size_t)(y0 + y) * benchWidth + x0) * 4u;
+                    uint8_t* destinationRow = direct.data() + ((size_t)(y0 + y) * benchWidth + x0) * 4u;
+                    memcpy(destinationRow, sourceRow, rowBytes);
+                }
+                uint8_t* tile = direct.data() + ((size_t)y0 * benchWidth + x0) * 4u;
+                if (!GradeRgba8(tile, tileWidth, tileHeight, benchWidth * 4, p, &err,
+                                nullptr, nullptr, x0, y0)) fails++;
+            }
+        }
+        double directMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - directStart).count();
+        int directDiff = 0;
+        for (size_t i = 0; i < whole.size(); i++) if (whole[i] != direct[i]) directDiff++;
+        auto exactStart = std::chrono::steady_clock::now();
+        if (!GradeRgba8(exact.data(), benchWidth, benchHeight, benchWidth * 4, p, &err,
+                        nullptr, nullptr, 0, 0, true, false)) fails++;
+        double exactMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - exactStart).count();
+        int maxError = 0;
+        size_t maxErrorIndex = 0;
+        for (size_t i = 0; i < whole.size(); i++) {
+            int error = std::abs((int)whole[i] - (int)exact[i]);
+            if (error > maxError) { maxError = error; maxErrorIndex = i; }
+        }
+        printf("[global tile parity] 2048x1024 diff=%d direct-diff=%d, full=%.2f ms packed=%.2f ms direct=%.2f ms exact=%.2f ms max-error=%d\n",
+               diff, directDiff, wholeMs, tileMs, directMs, exactMs, maxError);
+        if (maxError > 1)
+            printf("  max-error at pixel %llu, input=%d/%d/%d fast=%d/%d/%d exact=%d/%d/%d\n",
+                   (unsigned long long)(maxErrorIndex / 4u), benchSource[maxErrorIndex - maxErrorIndex % 4],
+                   benchSource[maxErrorIndex - maxErrorIndex % 4 + 1], benchSource[maxErrorIndex - maxErrorIndex % 4 + 2],
+                   whole[maxErrorIndex - maxErrorIndex % 4], whole[maxErrorIndex - maxErrorIndex % 4 + 1],
+                   whole[maxErrorIndex - maxErrorIndex % 4 + 2], exact[maxErrorIndex - maxErrorIndex % 4],
+                   exact[maxErrorIndex - maxErrorIndex % 4 + 1], exact[maxErrorIndex - maxErrorIndex % 4 + 2]);
+        if (diff != 0) fails++;
+        if (directDiff != 0) fails++;
+        if (maxError > 1) fails++;
+
+        const GradeParams extremes[] = {
+            { 100.f, 100.f, 5.f, 100.f, -100.f, 100.f, -100.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f },
+            { -100.f, -100.f, -5.f, -100.f, 100.f, -100.f, 100.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f },
+            { 0.f, 20.f, 1.f, 0.f, 0.f, 0.f, 0.f, -100.f, 100.f, 100.f, 100.f, 0.f, 0.f, 0.f }
+        };
+        int maxExtremeError = 0;
+        for (const GradeParams& extreme : extremes) {
+            std::vector<uint8_t> fast = benchSource;
+            std::vector<uint8_t> reference = benchSource;
+            if (!GradeRgba8(fast.data(), benchWidth, benchHeight, benchWidth * 4, extreme, &err) ||
+                !GradeRgba8(reference.data(), benchWidth, benchHeight, benchWidth * 4, extreme, &err,
+                            nullptr, nullptr, 0, 0, true, false)) {
+                fails++;
+                continue;
+            }
+            for (size_t i = 0; i < fast.size(); i++)
+                maxExtremeError = (std::max)(maxExtremeError, std::abs((int)fast[i] - (int)reference[i]));
+        }
+        printf("[global tone ratio accuracy] extreme max-error=%d bytes\n", maxExtremeError);
+        if (maxExtremeError > 1) fails++;
+    }
+
+    // 5) 阴影 +100：暗部抬升，亮部基本不动
     {
         GradeParams p; p.shadows = 100.0f;
         double ms = 0;
@@ -171,7 +312,7 @@ int main() {
         if (b1 > b0 * 1.10f) fails++;
     }
 
-    // 4) 高光 -100：亮部压暗
+    // 6) 高光 -100：亮部压暗
     {
         GradeParams p; p.highlights = -100.0f;
         double ms = 0;
@@ -183,7 +324,7 @@ int main() {
         if (b1 > b0 * 0.95f) fails++;
     }
 
-    // 5) 饱和度 -100：几乎去色
+    // 7) 饱和度 -100：几乎去色
     {
         GradeParams p; p.saturation = -100.0f;
         double ms = 0;
@@ -194,7 +335,7 @@ int main() {
         if (c1 > 0.02f) fails++;
     }
 
-    // 6) 去朦胧：先加一层雾，再验证对比度回升
+    // 8) 去朦胧：先加一层雾，再验证对比度回升
     {
         std::vector<uint8_t> hazy = src;
         for (size_t i = 0; i < hazy.size(); i += 4) {
@@ -213,7 +354,7 @@ int main() {
         if (m1 > m0 * 0.9f) fails++;
     }
 
-    // 7) 曲线单调性
+    // 9) 曲线单调性
     {
         float g[3] = { 1.f, 1.f, 1.f };
         GradeDebugWbGains(11.f, 0.f, g);
@@ -234,10 +375,9 @@ int main() {
         }
     }
 
-    // 8) 组合参数 + 出图
+    // 10) 组合参数 + 出图
     {
         GradeParams p;
-        p.profile = 0;
         p.temp = 11.f; p.tint = 0.f;
         p.exposure = -0.11f; p.contrast = 6.f;
         p.highlights = 0.f; p.shadows = 22.f;

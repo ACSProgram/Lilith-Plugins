@@ -1,5 +1,5 @@
 // LightGrade 照片试跑：读 24/32bpp BMP，按参数调色，输出前后两张 BMP。
-// 用法：grade_photo.exe <in.bmp> [profile temp tint exp contrast hi sh wh bl tex cla deh vib sat]
+// 用法：grade_photo.exe <in.bmp> [亮度 对比度 曝光度 高光 阴影 白阶 黑阶 色调 色温 饱和度 鲜艳度 纹理 清晰度 去朦胧]
 #include "grade_core.h"
 
 #include <cstdint>
@@ -83,7 +83,7 @@ static void PutBmp(const char* path, const uint8_t* rgba, int w, int h) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("usage: grade_photo <in.bmp> [profile temp tint exp contrast hi sh wh bl tex cla deh vib sat]\n");
+        printf("usage: grade_photo <in.bmp> [brightness contrast exposure highlights shadows whites blacks tint temp saturation vibrance texture clarity dehaze]\n");
         return 2;
     }
     std::vector<uint8_t> px;
@@ -95,25 +95,24 @@ int main(int argc, char** argv) {
 
     // 默认用用户截图里的参数
     GradeParams p;
-    p.profile = 0;
-    p.temp = 11; p.tint = 0;
-    p.exposure = -0.11f;
+    p.brightness = 0;
     p.contrast = 6;
+    p.exposure = -0.11f;
     p.highlights = 0; p.shadows = 22;
     p.whites = -7; p.blacks = -5;
+    p.temp = 11; p.tint = 0;
+    p.saturation = -1; p.vibrance = 11;
     p.texture = 0; p.clarity = 0; p.dehaze = 0;
-    p.vibrance = 11; p.saturation = -1;
 
-    float vals[14] = { (float)p.profile, p.temp, p.tint, p.exposure, p.contrast,
-                       p.highlights, p.shadows, p.whites, p.blacks,
-                       p.texture, p.clarity, p.dehaze, p.vibrance, p.saturation };
+    float vals[14] = { p.brightness, p.contrast, p.exposure, p.highlights, p.shadows,
+                       p.whites, p.blacks, p.tint, p.temp, p.saturation,
+                       p.vibrance, p.texture, p.clarity, p.dehaze };
     int n = (argc - 2 < 14) ? argc - 2 : 14;
     for (int i = 0; i < n; i++) vals[i] = (float)atof(argv[2 + i]);
-    p.profile = (int)vals[0];
-    p.temp = vals[1]; p.tint = vals[2]; p.exposure = vals[3]; p.contrast = vals[4];
-    p.highlights = vals[5]; p.shadows = vals[6]; p.whites = vals[7]; p.blacks = vals[8];
-    p.texture = vals[9]; p.clarity = vals[10]; p.dehaze = vals[11];
-    p.vibrance = vals[12]; p.saturation = vals[13];
+    p.brightness = vals[0]; p.contrast = vals[1]; p.exposure = vals[2];
+    p.highlights = vals[3]; p.shadows = vals[4]; p.whites = vals[5]; p.blacks = vals[6];
+    p.tint = vals[7]; p.temp = vals[8]; p.saturation = vals[9]; p.vibrance = vals[10];
+    p.texture = vals[11]; p.clarity = vals[12]; p.dehaze = vals[13];
 
     PutBmp("build\\photo_before.bmp", px.data(), w, h);
 

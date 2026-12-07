@@ -68,7 +68,7 @@
 ### LightGrade
 
 - 构建：`build\compile.bat`（DLL）、`compile_test.bat`（自测）、`compile_photo.bat`（照片试跑）。
-- 改 `plugin/grade_core.cpp` 必须跑 `build\grade_selftest.exe`，8 项全绿；改 `grade_plugin.cpp` 只保证编译，面板手感由用户实测。
+- 改 `plugin/grade_core.cpp` 必须跑 `build\grade_selftest.exe`，核心处理与进度测试全绿；改 `grade_plugin.cpp` 只保证编译，面板手感由用户实测。
 - property 对话框布局完全由 CSP 生成，控件顺序、滑块长度、对话框尺寸插件改不了。
 - 预览回调遇到 `Exit`/`Restart` 必须直接返回，绝不能发 `ProcessStateEnd`，否则 CSP 会把预览当成完成，对话框被关闭。
 - 读写图层用分块 `getBlockImageProc`；不要整幅 `getBitmapProc`/`setBitmapProc`（CSP 6 上单次 2.5 s 以上且写回不一定生效）。
