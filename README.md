@@ -1,6 +1,6 @@
 # CSP 插件集合
 
-给 CLIP STUDIO PAINT EX 5.1.1.0 x64 用的滤镜/桥接插件集合，一个 git 仓库统一管理。四个插件彼此独立，共用同一套宿主约束、构建环境和文档约定。
+给 CLIP STUDIO PAINT EX 5.1.1.0 x64 用的滤镜/桥接插件集合，一个 git 仓库统一管理。五个插件彼此独立，共用同一套宿主约束、构建环境和文档约定。
 
 ## 插件一览
 
@@ -10,6 +10,7 @@
 | `ColorBridge` | 颜色桥：主色/副色读写、颜色历史、热键事件通道 | 进程内插件 + 本机命名管道，另有注入调试形态 | 0.8.0，插件形态已实机验证读写往返、事件通道与稳定性 |
 | `LightGrade` | LR 风格调色（曝光/对比/高光阴影/清晰度/去朦胧等） | 滤镜 DLL，带自测与照片试跑工具 | 0.4.2，面板与预览可用 |
 | `LutGrade` | `.cube` LUT 调色（3D/1D） | 滤镜 DLL，带自测 | 0.1.6，分块处理大图，按钮选文件 + 强度，预览可用 |
+| `MixGrade` | LR 混色器风格（6 固定色相带的色相/饱和度/明度） | 滤镜 DLL，带自测 | 0.1.2，6 色相带与预览可用；点颜色暂未做 |
 
 ## 仓库结构
 
@@ -22,6 +23,7 @@ Plugins/
   ColorBridge/       颜色桥 + 事件通道（另有 docs/ 逆向结论）
   LightGrade/        调色滤镜
   LutGrade/          LUT 调色滤镜
+  MixGrade/          混色器滤镜
 ```
 
 每个插件目录自带 `README.md`（该项目的定位、用法、构建、已知限制）、`CHANGELOG.md`、源码和自测；深层结论放各自的 `docs/`。
@@ -42,6 +44,7 @@ Plugins/
 | ColorBridge | `ColorBridge\bridge\build\compile_plugin.bat` | 无菜单；启动即加载，客户端走本机管道 |
 | LightGrade | `LightGrade\build\compile.bat` | 滤镜 → Lilith → 调色（Lightroom 风格） |
 | LutGrade | `LutGrade\build\compile.bat` | 滤镜 → Lilith → LUT 调色 |
+| MixGrade | `MixGrade\build\compile.bat` | 滤镜 → Lilith → 混色器（LR 风格） |
 
 各插件的安装步骤、参数、自测命令见对应目录的 `README.md`。
 

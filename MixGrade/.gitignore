@@ -1,0 +1,21 @@
+# 构建产物
+/build/*
+!/build/*.bat
+
+# 临时设计稿，不入库
+/_design_tmp/
+
+# 测试 / 调试产物
+*.bmp
+*.png
+*.exe
+*.obj
+*.dll
+*.lib
+*.exp
+*.res
+*.pdb
+*.ilk
+*.map
+*.log
+__pycache__/
