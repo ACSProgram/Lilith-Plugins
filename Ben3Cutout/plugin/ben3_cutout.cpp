@@ -24,8 +24,35 @@
 
 #include "TriglavPlugInSDK/TriglavPlugInSDK.h"
 #include "ben3_core.h"
+#include "lilith_host.h"
+#include "lilith_io.h"
+#ifdef BEN3_BUNDLED
+#include "server_process.h"
+#endif
 
+// shared/host 只通过 lilith::LogLine 记日志。Ben3 保留自己的 JSON 配置与可配置
+// 日志路径，所以把共享层这少量日志转发到 Ben3 的日志文件，不另开一个日志。
+namespace lilith {
+void LogLine(const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    ::LogLine("%s", buf);
+}
+}  // namespace lilith
+
+#ifdef BEN3_BUNDLED
+static const char* kModuleID = "C3F1A9E2-7B4D-4F8A-9E2C-5A1D3B6C8F07";
+#else
 static const char* kModuleID = "8A5E5A4C-3B7D-4E2A-9C1F-6D2B0A7E5C31";
+#endif
+
+using lilith::Empty;
+using lilith::FromSdk;
+using lilith::Intersect;
+using RectI = lilith::RectI;
 
 static HINSTANCE g_hinst = nullptr;
 static std::wstring g_dllDir;
@@ -48,8 +75,15 @@ struct PluginState {
     std::thread idleThread;
     bool idleStop = false;
 
+#ifdef BEN3_BUNDLED
+    BundledServer server;
+#endif
+
     ~PluginState() {
         StopIdleUnload();
+#ifdef BEN3_BUNDLED
+        StopBundledServer(server);
+#endif
     }
 
     void StartIdleUnload() {
@@ -104,10 +138,15 @@ struct PluginState {
             }
         }
     }
-    // CSP 正常退出时最后尝试一次卸载。短超时：服务端没开也不能拖住关闭。
-    void UnloadOnTerminate() {
+    // CSP 正常退出时收尾：外部版最后尝试一次 /unload，打包版直接停掉自己拉起的服务。
+    void Shutdown() {
         StopIdleUnload();
         std::lock_guard<std::mutex> modelLock(modelMutex);
+#ifdef BEN3_BUNDLED
+        StopBundledServer(server);
+        modelLoaded = false;
+        ResetBen3LoadedFlag();
+#else
         if (!modelLoaded) return;
         std::wstring err;
         if (UnloadBen3(cfg, err, 2000)) {
@@ -116,7 +155,26 @@ struct PluginState {
         } else {
             LogLine("terminate unload skipped: %s", WideToUtf8(err).c_str());
         }
+#endif
     }
+
+#ifdef BEN3_BUNDLED
+    // 打包版首次抠图时拉起服务；重复初始化保留了端口的话直接复用。
+    bool EnsureServer(Ben3Status& st, std::wstring& err) {
+        if (IsBundledServerRunning(server)) return true;
+
+        StopBundledServer(server);
+        ResetBen3LoadedFlag();
+        modelLoaded = false;
+
+        if (!StartBundledServer(dllDir, server, cfg, err)) {
+            st = Ben3Status::PortUnavailable;
+            return false;
+        }
+        lastUse = std::chrono::steady_clock::now();
+        return true;
+    }
+#endif
 };
 
 static PluginState* g_state = nullptr;
@@ -135,49 +193,11 @@ static std::wstring GetDllDir() {
     return p.substr(0, pos);
 }
 
-static void LogFailure(PluginState* st, const std::wstring& msg) {
+static void ReportFailure(PluginState* st, const std::wstring& msg) {
+    // 官方 FilterPlugIn SDK 没有给插件“弹宿主对话框”的接口，
+    // PlugIn\PAINT 里的官方滤镜也只返回 Failed，所以这里只记日志。
     if (st) st->lastError = msg;
     LogLine("ERROR: %s", WideToUtf8(msg).c_str());
-}
-
-static void ReportFailure(PluginState* st, const std::wstring& msg) {
-    // 官方 FilterPlugIn SDK 没有给插件“弹宿主对话框”的接口。
-    // PlugIn\PAINT 里的官方滤镜也只返回 Failed，不弹 MessageBox。
-    // 这里只写日志，让 CSP 自己处理失败，避免系统窗口盖在 CSP 上面。
-    LogFailure(st, msg);
-}
-
-struct RectI {
-    int l = 0, t = 0, r = 0, b = 0;
-};
-
-static bool Empty(const RectI& r) { return r.r <= r.l || r.b <= r.t; }
-
-static RectI FromSdk(const TriglavPlugInRect& r) {
-    RectI o;
-    o.l = (int)r.left;
-    o.t = (int)r.top;
-    o.r = (int)r.right;
-    o.b = (int)r.bottom;
-    return o;
-}
-
-static TriglavPlugInRect ToSdk(const RectI& r) {
-    TriglavPlugInRect o;
-    o.left = r.l;
-    o.top = r.t;
-    o.right = r.r;
-    o.bottom = r.b;
-    return o;
-}
-
-static RectI Intersect(const RectI& a, const RectI& b) {
-    RectI o;
-    o.l = (std::max)(a.l, b.l);
-    o.t = (std::max)(a.t, b.t);
-    o.r = (std::min)(a.r, b.r);
-    o.b = (std::min)(a.b, b.b);
-    return o;
 }
 
 static int ClampInt(int v, int lo, int hi) {
@@ -187,47 +207,15 @@ static int ClampInt(int v, int lo, int hi) {
 }
 
 // -----------------------------------------------------------------------------
-// 读取图层
+// 缩放采样（源块读取仍需 alpha，所以留在插件里）
 // -----------------------------------------------------------------------------
 
-struct LayerInfo {
-    RectI rect;
-    int width = 0;
-    int height = 0;
-    bool gray = false;
-    TriglavPlugInOffscreenObject source = nullptr;
-    TriglavPlugInOffscreenObject dest = nullptr;
-    TriglavPlugInOffscreenService* offscreenService = nullptr;
-};
-
-static bool CollectBlocks(TriglavPlugInOffscreenObject obj,
-                          TriglavPlugInOffscreenService* os,
-                          const RectI& bounds,
-                          std::vector<RectI>& out) {
-    out.clear();
-    if (!obj || !os || !os->getBlockRectCountProc || !os->getBlockRectProc || Empty(bounds)) return false;
-
-    TriglavPlugInRect b = ToSdk(bounds);
-    TriglavPlugInInt count = 0;
-    if (os->getBlockRectCountProc(&count, obj, &b) != kTriglavPlugInAPIResultSuccess) return false;
-    if (count <= 0 || count > 4000000) return false;
-
-    out.reserve((size_t)count);
-    for (TriglavPlugInInt i = 0; i < count; i++) {
-        TriglavPlugInRect br = {};
-        if (os->getBlockRectProc(&br, i, obj, &b) != kTriglavPlugInAPIResultSuccess) return false;
-        RectI r = FromSdk(br);
-        r = Intersect(r, bounds);
-        if (!Empty(r)) out.push_back(r);
-    }
-    return !out.empty();
-}
-
 // 把源图层缩小累加到 sw*sh 的 RGB 图里（box 平均）。透明处铺白。
-static bool BuildDownscaledSource(const LayerInfo& layer, int maxSide,
+static bool BuildDownscaledSource(const lilith::LayerPair& layer,
+                                  TriglavPlugInOffscreenService* os, int maxSide,
                                   std::vector<uint8_t>& rgbOut, int& outW, int& outH,
                                   std::wstring& err) {
-    if (!layer.source || !layer.offscreenService) {
+    if (!layer.src || !os) {
         err = L"源图层对象为空";
         return false;
     }
@@ -242,23 +230,17 @@ static bool BuildDownscaledSource(const LayerInfo& layer, int maxSide,
     std::vector<uint32_t> cnt((size_t)outW * outH, 0);
 
     std::vector<RectI> blocks;
-    if (!CollectBlocks(layer.source, layer.offscreenService, layer.rect, blocks)) {
+    if (!lilith::EnumerateBlocks(layer.src, os, layer.rect, &blocks, &err)) {
+        return false;
+    }
+    if (blocks.empty()) {
         err = L"读取图层分块失败（图层可能为空或尺寸异常）";
         return false;
     }
 
-    TriglavPlugInOffscreenService* os = layer.offscreenService;
-
-    TriglavPlugInInt cr = 0, cg = 0, cb = 0;
-    if (layer.gray) {
-        cr = cg = cb = 0;
-    } else {
-        if (!os->getRGBChannelIndexProc ||
-            os->getRGBChannelIndexProc(&cr, &cg, &cb, layer.source) != kTriglavPlugInAPIResultSuccess) {
-            err = L"读取 RGB 通道索引失败";
-            return false;
-        }
-    }
+    const TriglavPlugInInt cr = layer.srcCh.r;
+    const TriglavPlugInInt cg = layer.srcCh.g;
+    const TriglavPlugInInt cb = layer.srcCh.b;
 
     const int W = layer.width;
     const int H = layer.height;
@@ -275,7 +257,7 @@ static bool BuildDownscaledSource(const LayerInfo& layer, int maxSide,
 
         if (!os->getBlockImageProc ||
             os->getBlockImageProc(&imageAddr, &rowBytes, &pixelBytes, &imgRect,
-                                  layer.source, &pos) != kTriglavPlugInAPIResultSuccess) {
+                                  layer.src, &pos) != kTriglavPlugInAPIResultSuccess) {
             continue;
         }
         if (!imageAddr || rowBytes <= 0 || pixelBytes <= 0) continue;
@@ -283,7 +265,7 @@ static bool BuildDownscaledSource(const LayerInfo& layer, int maxSide,
         if (os->getBlockAlphaProc) {
             void* a = nullptr;
             TriglavPlugInInt aRow = 0, aPixel = 0;
-            if (os->getBlockAlphaProc(&a, &aRow, &aPixel, &alphaRect, layer.source, &pos) ==
+            if (os->getBlockAlphaProc(&a, &aRow, &aPixel, &alphaRect, layer.src, &pos) ==
                 kTriglavPlugInAPIResultSuccess && a && aRow > 0 && aPixel > 0) {
                 alphaAddr = a;
                 alphaRowBytes = aRow;
@@ -418,186 +400,60 @@ static void FeatherMask(std::vector<float>& mask, int w, int h, int radius) {
 }
 
 // -----------------------------------------------------------------------------
-// 写回：黑白图（主体黑、背景白），alpha 不动
+// 写回：shared/host 逐块回调，把 1024 mask 上采样成黑白图
 // -----------------------------------------------------------------------------
 
-static bool WriteBwResult(const LayerInfo& layer, const std::vector<float>& mask,
-                          int maskW, int maskH, const RectI& writeRect,
-                          const std::vector<RectI>& blocks,
-                          TriglavPlugInFilterRunRecord* runRecord,
-                          TriglavPlugInHostObject host,
-                          std::wstring& err) {
-    if (blocks.empty()) return true;
+struct BwWriteContext {
+    const std::vector<float>* mask = nullptr;
+    int maskW = 0;
+    int maskH = 0;
+    const lilith::LayerPair* layer = nullptr;
+};
 
-    TriglavPlugInOffscreenService* os = layer.offscreenService;
-    TriglavPlugInInt cr = 0, cg = 0, cb = 0;
-    if (layer.gray) {
-        cr = cg = cb = 0;
-    } else {
-        if (!os->getRGBChannelIndexProc ||
-            os->getRGBChannelIndexProc(&cr, &cg, &cb, layer.dest) != kTriglavPlugInAPIResultSuccess) {
-            err = L"读取目标图层 RGB 通道索引失败";
-            return false;
-        }
-    }
-
-    TriglavPlugInBool hasSel = kTriglavPlugInBoolFalse;
-    if (runRecord->hasSelectAreaOffscreenProc) {
-        runRecord->hasSelectAreaOffscreenProc(&hasSel, host);
-    }
-    TriglavPlugInOffscreenObject selObj = nullptr;
-    if (hasSel && runRecord->getSelectAreaOffscreenProc) {
-        runRecord->getSelectAreaOffscreenProc(&selObj, host);
-    }
-    if (hasSel != kTriglavPlugInBoolFalse && !selObj) {
-        err = L"选区对象在写入阶段丢失，已放弃写入";
-        return false;
-    }
-    const bool selectionActive = (hasSel != kTriglavPlugInBoolFalse) && selObj != nullptr;
-
-    if (runRecord->setProgressTotalProc) {
-        runRecord->setProgressTotalProc(host, (TriglavPlugInInt)blocks.size());
-    }
-
+static bool ApplyBw(void* data, uint8_t* rgba, int width, int height, int stride,
+                    int originX, int originY, std::wstring* err) {
+    (void)err;
+    const BwWriteContext& ctx = *(const BwWriteContext*)data;
+    const float* mask = ctx.mask->data();
+    const lilith::LayerPair& layer = *ctx.layer;
+    const int maskW = ctx.maskW;
+    const int maskH = ctx.maskH;
     const int W = layer.width;
     const int H = layer.height;
-    const int totalBlocks = (int)blocks.size();
-    int done = 0;
 
-    for (int bi = 0; bi < totalBlocks; bi++) {
-        if ((bi & 15) == 0 && runRecord->processProc) {
-            TriglavPlugInInt pr = kTriglavPlugInFilterRunProcessResultContinue;
-            runRecord->processProc(&pr, host, kTriglavPlugInFilterRunProcessStateContinue);
-            if (pr == kTriglavPlugInFilterRunProcessResultExit ||
-                pr == kTriglavPlugInFilterRunProcessResultRestart) {
-                LogLine("process cancelled at block %d/%d", bi, totalBlocks);
-                break;
-            }
-        }
+    for (int y = 0; y < height; y++) {
+        uint8_t* row = rgba + (size_t)y * (size_t)stride;
+        const float v = ((float)(originY + y - layer.rect.t) + 0.5f) * (float)maskH / (float)H;
+        const float cv = (std::min)((std::max)(v, 0.0f), (float)(maskH - 1));
+        const int y0 = (int)cv;
+        const int y1 = (std::min)(y0 + 1, maskH - 1);
+        const float fy = cv - (float)y0;
 
-        const RectI& blk = blocks[bi];
-        TriglavPlugInPoint pos = { blk.l, blk.t };
-        void* imageAddr = nullptr;
-        TriglavPlugInInt rowBytes = 0, pixelBytes = 0;
-        TriglavPlugInRect imgRect = {};
+        for (int x = 0; x < width; x++) {
+            const float u = ((float)(originX + x - layer.rect.l) + 0.5f) * (float)maskW / (float)W;
+            const float cu = (std::min)((std::max)(u, 0.0f), (float)(maskW - 1));
+            const int x0 = (int)cu;
+            const int x1 = (std::min)(x0 + 1, maskW - 1);
+            const float fx = cu - (float)x0;
 
-        if (!os->getBlockImageProc ||
-            os->getBlockImageProc(&imageAddr, &rowBytes, &pixelBytes, &imgRect,
-                                  layer.dest, &pos) != kTriglavPlugInAPIResultSuccess) {
-            continue;
-        }
-        if (!imageAddr || rowBytes <= 0 || pixelBytes <= 0) continue;
+            const float m00 = mask[(size_t)y0 * maskW + x0];
+            const float m10 = mask[(size_t)y0 * maskW + x1];
+            const float m01 = mask[(size_t)y1 * maskW + x0];
+            const float m11 = mask[(size_t)y1 * maskW + x1];
+            float m = (m00 * (1 - fx) + m10 * fx) * (1 - fy) +
+                      (m01 * (1 - fx) + m11 * fx) * fy;
 
-        RectI ir = Intersect(FromSdk(imgRect), blk);
-        if (Empty(ir)) continue;
+            if (!std::isfinite(m)) m = 0.0f;
+            if (m < 0.0f) m = 0.0f;
+            if (m > 1.0f) m = 1.0f;
 
-        int maxIdx = (int)cr;
-        if (!layer.gray) {
-            if ((int)cg > maxIdx) maxIdx = (int)cg;
-            if ((int)cb > maxIdx) maxIdx = (int)cb;
-        }
-        if (maxIdx >= (int)pixelBytes) {
-            LogLine("write: bad channel index max=%d pixelBytes=%d", maxIdx, (int)pixelBytes);
-            continue;
-        }
-        if ((long long)(ir.r - blk.l - 1) * pixelBytes + maxIdx >= (long long)rowBytes) {
-            LogLine("write: bad rowBytes need=%lld rowBytes=%d",
-                    (long long)(ir.r - blk.l - 1) * pixelBytes + maxIdx, (int)rowBytes);
-            continue;
-        }
-
-        void* selAddr = nullptr;
-        TriglavPlugInInt selRow = 0, selPixel = 0;
-        TriglavPlugInRect selRect = {};
-        RectI si = {};
-        if (selObj && os->getBlockSelectAreaProc) {
-            os->getBlockSelectAreaProc(&selAddr, &selRow, &selPixel, &selRect, selObj, &pos);
-        }
-        if (selectionActive) {
-            if (!selAddr || selRow <= 0 || selPixel <= 0) {
-                continue; // 该分块不在选区内
-            }
-            si = Intersect(FromSdk(selRect), blk);
-            if (Empty(si)) continue;
-            if ((long long)(si.r - blk.l - 1) * selPixel >= (long long)selRow) {
-                LogLine("write: bad sel rowBytes");
-                continue;
-            }
-        }
-
-        int l = (std::max)(ir.l, writeRect.l);
-        int t = (std::max)(ir.t, writeRect.t);
-        int r = (std::min)(ir.r, writeRect.r);
-        int bb = (std::min)(ir.b, writeRect.b);
-        if (selectionActive) {
-            l = (std::max)(l, si.l);
-            t = (std::max)(t, si.t);
-            r = (std::min)(r, si.r);
-            bb = (std::min)(bb, si.b);
-        }
-        if (r <= l || bb <= t) continue;
-
-        for (int y = t; y < bb; y++) {
-            uint8_t* row = (uint8_t*)imageAddr + (size_t)(y - blk.t) * (size_t)rowBytes;
-            const uint8_t* srow = nullptr;
-            if (selAddr) srow = (const uint8_t*)selAddr + (size_t)(y - blk.t) * (size_t)selRow;
-
-            for (int x = l; x < r; x++) {
-                uint8_t sel = 255;
-                if (srow) {
-                    sel = srow[(size_t)(x - blk.l) * (size_t)selPixel];
-                } else if (selectionActive) {
-                    continue;
-                }
-                if (sel == 0) continue;
-
-                float u = ((float)(x - layer.rect.l) + 0.5f) * (float)maskW / (float)W;
-                float v = ((float)(y - layer.rect.t) + 0.5f) * (float)maskH / (float)H;
-                if (u < 0.0f) u = 0.0f;
-                if (u > (float)(maskW - 1)) u = (float)(maskW - 1);
-                if (v < 0.0f) v = 0.0f;
-                if (v > (float)(maskH - 1)) v = (float)(maskH - 1);
-
-                int x0 = (int)u, y0 = (int)v;
-                int x1 = (std::min)(x0 + 1, maskW - 1);
-                int y1 = (std::min)(y0 + 1, maskH - 1);
-                float fx = u - (float)x0, fy = v - (float)y0;
-
-                float m00 = mask[(size_t)y0 * maskW + x0];
-                float m10 = mask[(size_t)y0 * maskW + x1];
-                float m01 = mask[(size_t)y1 * maskW + x0];
-                float m11 = mask[(size_t)y1 * maskW + x1];
-                float m = (m00 * (1 - fx) + m10 * fx) * (1 - fy) +
-                          (m01 * (1 - fx) + m11 * fx) * fy;
-
-                if (!std::isfinite(m)) m = 0.0f;
-                if (m < 0.0f) m = 0.0f;
-                if (m > 1.0f) m = 1.0f;
-
-                // BEN3 alpha: 1=主体。输出黑白图：主体黑、背景白
-                uint8_t gray = (uint8_t)ClampInt((int)std::lround((1.0f - m) * 255.0f), 0, 255);
-
-                uint8_t* px = row + (size_t)(x - blk.l) * (size_t)pixelBytes;
-                if (layer.gray) {
-                    uint8_t oldv = px[cr];
-                    px[cr] = (uint8_t)(((int)oldv * (255 - sel) + (int)gray * sel + 127) / 255);
-                } else {
-                    uint8_t oldr = px[cr], oldg = px[cg], oldb = px[cb];
-                    px[cr] = (uint8_t)(((int)oldr * (255 - sel) + (int)gray * sel + 127) / 255);
-                    px[cg] = (uint8_t)(((int)oldg * (255 - sel) + (int)gray * sel + 127) / 255);
-                    px[cb] = (uint8_t)(((int)oldb * (255 - sel) + (int)gray * sel + 127) / 255);
-                }
-            }
-        }
-
-        if (runRecord->updateDestinationOffscreenRectProc) {
-            TriglavPlugInRect ur = ToSdk(blk);
-            runRecord->updateDestinationOffscreenRectProc(host, &ur);
-        }
-
-        done++;
-        if (runRecord->setProgressDoneProc) {
-            runRecord->setProgressDoneProc(host, (TriglavPlugInInt)done);
+            // BEN3 alpha: 1=主体。输出黑白图：主体黑、背景白
+            const uint8_t gray =
+                (uint8_t)ClampInt((int)std::lround((1.0f - m) * 255.0f), 0, 255);
+            uint8_t* px = row + (size_t)x * 4u;
+            px[0] = gray;
+            px[1] = gray;
+            px[2] = gray;
         }
     }
     return true;
@@ -609,6 +465,10 @@ static bool WriteBwResult(const LayerInfo& layer, const std::vector<float>& mask
 
 static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugInInt* result) {
     *result = kTriglavPlugInCallResultFailed;
+    if (!st) {
+        ReportFailure(nullptr, L"插件状态丢失");
+        return;
+    }
 
     TriglavPlugInHostObject host = server->hostObject;
     TriglavPlugInRecordSuite* rs = &server->recordSuite;
@@ -621,10 +481,7 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
         return;
     }
 
-    // 基础状态
-    TriglavPlugInBool maskSelected = kTriglavPlugInBoolFalse;
-    if (frr->isLayerMaskSelectedProc) frr->isLayerMaskSelectedProc(&maskSelected, host);
-    if (maskSelected) {
+    if (lilith::IsLayerMaskSelected(server)) {
         ReportFailure(st, L"当前选中的是图层蒙版。请选中图像图层本身再执行。");
         return;
     }
@@ -638,9 +495,9 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
         }
     }
 
-    // CSP synchronizes the current panel values when processing starts. Read
-    // the property after Start so this pass uses the value the user selected.
-    int feather = st ? st->cfg.feather : 0;
+    // 宿主在开始处理时会把面板当前值同步到 property 对象。必须在 Start 之后读，
+    // 否则拿到的是上一次的值。
+    int feather = st->cfg.feather;
     if (frr->getPropertyProc && ss->propertyService && ss->propertyService->getIntegerValueProc) {
         TriglavPlugInPropertyObject prop = nullptr;
         TriglavPlugInInt propertyResult = frr->getPropertyProc(&prop, host);
@@ -654,97 +511,23 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
     }
     feather = ClampInt(feather, 0, 100);
 
-    LayerInfo layer;
-    layer.offscreenService = os;
-
-    if (frr->getSourceOffscreenProc(&layer.source, host) != kTriglavPlugInAPIResultSuccess || !layer.source) {
-        ReportFailure(st, L"读取源图层失败");
+    // 图层解析、通道序与选区校验统一交给 shared/host。
+    lilith::LayerPair layer;
+    std::wstring err;
+    if (!lilith::ResolveLayerPair(server, &layer, &err)) {
+        ReportFailure(st, err);
         return;
-    }
-    if (frr->getDestinationOffscreenProc(&layer.dest, host) != kTriglavPlugInAPIResultSuccess || !layer.dest) {
-        ReportFailure(st, L"读取目标图层失败");
-        return;
-    }
-
-    TriglavPlugInInt w = 0, h = 0;
-    if (!os->getWidthProc || !os->getHeightProc ||
-        os->getWidthProc(&w, layer.source) != kTriglavPlugInAPIResultSuccess ||
-        os->getHeightProc(&h, layer.source) != kTriglavPlugInAPIResultSuccess ||
-        w <= 0 || h <= 0) {
-        ReportFailure(st, L"图层尺寸读取失败");
-        return;
-    }
-
-    layer.width = (int)w;
-    layer.height = (int)h;
-
-    TriglavPlugInRect lr = {};
-    if (os->getRectProc && os->getRectProc(&lr, layer.source) == kTriglavPlugInAPIResultSuccess) {
-        layer.rect = FromSdk(lr);
-    } else {
-        layer.rect = { 0, 0, layer.width, layer.height };
-    }
-    if (Empty(layer.rect) || (layer.rect.r - layer.rect.l) != layer.width ||
-        (layer.rect.b - layer.rect.t) != layer.height) {
-        layer.rect = { 0, 0, layer.width, layer.height };
-    }
-
-    TriglavPlugInInt order = 0;
-    if (!os->getChannelOrderProc ||
-        os->getChannelOrderProc(&order, layer.source) != kTriglavPlugInAPIResultSuccess) {
-        ReportFailure(st, L"读取图层通道类型失败");
-        return;
-    }
-
-    if (order == kTriglavPlugInOffscreenChannelOrderGrayAlpha) {
-        layer.gray = true;
-    } else if (order == kTriglavPlugInOffscreenChannelOrderRGBAlpha) {
-        layer.gray = false;
-    } else {
-        ReportFailure(st, L"只支持彩色或灰度栅格图层（不支持 CMYK/二值图层）");
-        return;
-    }
-
-    // 选区：有选区时必须严格只写选区内，读不到选区信息就放弃，避免写到外面破坏撤销
-    bool hasSelection = false;
-    RectI selRect = layer.rect;
-    TriglavPlugInBool hasSel = kTriglavPlugInBoolFalse;
-    if (frr->hasSelectAreaOffscreenProc) frr->hasSelectAreaOffscreenProc(&hasSel, host);
-    if (hasSel) {
-        TriglavPlugInOffscreenObject selObj = nullptr;
-        if (!frr->getSelectAreaOffscreenProc ||
-            frr->getSelectAreaOffscreenProc(&selObj, host) != kTriglavPlugInAPIResultSuccess || !selObj) {
-            ReportFailure(st, L"检测到选区，但读取选区对象失败，已放弃写入");
-            return;
-        }
-        TriglavPlugInRect sr = {};
-        if (!frr->getSelectAreaRectProc ||
-            frr->getSelectAreaRectProc(&sr, host) != kTriglavPlugInAPIResultSuccess) {
-            ReportFailure(st, L"检测到选区，但读取选区范围失败，已放弃写入");
-            return;
-        }
-        RectI rr = FromSdk(sr);
-        if (Empty(rr)) {
-            ReportFailure(st, L"选区为空，已放弃写入");
-            return;
-        }
-        selRect = Intersect(rr, layer.rect);
-        if (Empty(selRect)) {
-            ReportFailure(st, L"选区与图层不相交，已放弃写入");
-            return;
-        }
-        hasSelection = true;
     }
 
     // 1) 源图层 -> 缩小 RGB
     std::vector<uint8_t> rgb;
     int sw = 0, sh = 0;
-    std::wstring err;
-    if (!BuildDownscaledSource(layer, st ? st->cfg.maxSide : 1024, rgb, sw, sh, err)) {
+    if (!BuildDownscaledSource(layer, os, st->cfg.maxSide, rgb, sw, sh, err)) {
         ReportFailure(st, err);
         return;
     }
-    LogLine("source %dx%d -> infer %dx%d, gray=%d, feather=%d", layer.width, layer.height, sw, sh, layer.gray ? 1 : 0, feather);
+    LogLine("source %dx%d -> infer %dx%d, gray=%d, feather=%d", layer.width, layer.height, sw, sh,
+            layer.gray ? 1 : 0, feather);
 
     // 2) BMP + 推理
     std::vector<uint8_t> bmp = EncodeBmp24(rgb.data(), sw, sh);
@@ -755,10 +538,6 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
 
     Ben3Status bst = Ben3Status::Internal;
     std::wstring berr;
-    if (!st) {
-        ReportFailure(nullptr, L"插件状态丢失");
-        return;
-    }
 
     Ben3Result br;
     long long totalMs = 0;
@@ -766,8 +545,16 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
         // 与空闲卸载线程共用一把锁：推理期间不会被 /unload 插进来。
         std::lock_guard<std::mutex> modelLock(st->modelMutex);
         st->lastUse = std::chrono::steady_clock::now();
+#ifdef BEN3_BUNDLED
+        // 第一次抠图才拉起打包的 OnnxRuntimeEngine，端口由插件自己挑。
+        if (!st->EnsureServer(bst, berr)) {
+            ReportFailure(st, std::wstring(Ben3StatusText(bst)) + L"\n" + berr);
+            return;
+        }
+#else
         // 本次尝试之后，空闲到点就让服务端 /unload（接口幂等，没加载也安全）。
         st->modelLoaded = true;
+#endif
 
         if (!EnsureBen3Loaded(st->cfg, st->dllDir, bst, berr)) {
             ReportFailure(st, std::wstring(Ben3StatusText(bst)) + L"\n" + berr);
@@ -812,27 +599,22 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
         FeatherMask(br.alpha, 1024, 1024, radius);
     }
 
-    // 4) 黑白图写回（alpha 不动）
-    RectI writeRect = hasSelection ? Intersect(layer.rect, selRect) : layer.rect;
-    if (Empty(writeRect)) {
-        *result = kTriglavPlugInCallResultSuccess;
-        return;
-    }
+    // 4) 黑白图写回：图层块枚举、选区混合、进度与 End 都由 shared/host 处理。
+    BwWriteContext writeCtx;
+    writeCtx.mask = &br.alpha;
+    writeCtx.maskW = 1024;
+    writeCtx.maskH = 1024;
+    writeCtx.layer = &layer;
 
-    std::vector<RectI> blocks;
-    if (!CollectBlocks(layer.dest, os, writeRect, blocks)) {
-        ReportFailure(st, L"目标图层分块读取失败（图层可能为空）");
-        return;
-    }
-
-    if (!WriteBwResult(layer, br.alpha, 1024, 1024, writeRect, blocks, frr, host, err)) {
+    // 本插件不接 shared/props，也没有重跑循环，这个状态对象只用来承接
+    // RunBlockPass 在 Continue / End 期间打的标记。
+    lilith::PanelState panel;
+    lilith::BlockPassOptions options;
+    const lilith::PassOutcome outcome =
+        lilith::RunBlockPass(server, panel, layer, options, ApplyBw, &writeCtx, &err);
+    if (outcome == lilith::PassOutcome::Failed) {
         ReportFailure(st, err);
         return;
-    }
-
-    if (frr->processProc) {
-        TriglavPlugInInt pe = kTriglavPlugInFilterRunProcessResultContinue;
-        frr->processProc(&pe, host, kTriglavPlugInFilterRunProcessStateEnd);
     }
 
     *result = kTriglavPlugInCallResultSuccess;
@@ -846,8 +628,8 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
 static void ModuleTerminate(PluginState** data) {
     PluginState* st = (data && *data) ? (PluginState*)*data : g_state;
     if (st) {
-        // 先停空闲线程，再尝试 /unload；正常退出能顺带释放显存。
-        st->UnloadOnTerminate();
+        // 先停空闲线程，再收尾（外部版 /unload，打包版停服务进程）。
+        st->Shutdown();
         {
             // 等正在跑的滤镜读像素结束，再把状态删掉。
             std::lock_guard<std::mutex> lock(st->modelMutex);
@@ -920,17 +702,52 @@ static void ModuleInitialize(TriglavPlugInInt* result, TriglavPlugInPtr* data, T
         }
     }
     // 重复初始化时把旧配置/状态清掉，但保留已分配的线程对象。
-    st->cfg = Ben3Config{};
     st->dllDir = g_dllDir;
     st->lastError.clear();
     st->hostVersion = (int)hostVersion;
     st->lastUse = std::chrono::steady_clock::now();
     st->lastUnloadAttempt = std::chrono::steady_clock::time_point{};
 
-    // 默认日志，先开起来，配置读取失败也有记录
-    std::wstring defaultLog;
     wchar_t local[MAX_PATH] = {};
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+
+#ifdef BEN3_BUNDLED
+    // 打包版没有 JSON：服务、模型都在 DLL 同目录，端口由插件自己挑。
+    st->cfg = Ben3Config{};
+    st->cfg.host = L"127.0.0.1";
+    st->cfg.port = 0;
+    st->cfg.modelPath = JoinPath(JoinPath(g_dllDir, L"model"), L"ben3_fp32_opt.onnx");
+    st->cfg.modelPathBase = L"plugin";
+    st->cfg.modelBaseDir.clear();
+    st->cfg.autoLoad = true;
+    st->cfg.timeoutMs = 20000;
+    st->cfg.loadTimeoutMs = 120000;
+    st->cfg.maxSide = 1024;
+    st->cfg.feather = 0;
+    st->cfg.idleUnloadMs = 600000;
+    st->cfg.logPath.clear();
+    st->modelLoaded = false;
+    // CSP 重复初始化：保留已启动的进程与端口。
+    if (st->server.port > 0) st->cfg.port = st->server.port;
+
+    // 打包版日志和外部版分开，避免两个 DLL 抢同一个文件。
+    std::wstring defaultLog;
+    if (n > 0 && n < MAX_PATH) {
+        defaultLog = std::wstring(local) + L"\\Lilith-Ben3Cutout-Bundled.log";
+    } else {
+        defaultLog = g_dllDir.empty() ? L"Ben3Cutout-Bundled.log"
+                                      : (g_dllDir + L"\\Ben3Cutout-Bundled.log");
+    }
+    SetLogPath(defaultLog);
+
+    LogLine("bundled init: dllDir=%s, serverRunning=%d, port=%d",
+            WideToUtf8(g_dllDir).c_str(), IsBundledServerRunning(st->server) ? 1 : 0,
+            st->server.port);
+#else
+    st->cfg = Ben3Config{};
+
+    // 默认日志，先开起来，配置读取失败也有记录
+    std::wstring defaultLog;
     if (n > 0 && n < MAX_PATH) {
         defaultLog = std::wstring(local) + L"\\Lilith-Ben3Cutout.log";
     } else {
@@ -960,6 +777,7 @@ static void ModuleInitialize(TriglavPlugInInt* result, TriglavPlugInPtr* data, T
             WideToUtf8(g_dllDir).c_str(),
             WideToUtf8(st->cfg.host).c_str(), st->cfg.port,
             WideToUtf8(st->cfg.modelPathBase).c_str(), st->cfg.autoLoad ? 1 : 0);
+#endif
 
     if (st->cfg.autoLoad && st->cfg.idleUnloadMs > 0) {
         try {
@@ -1004,93 +822,84 @@ static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* serv
         return;
     }
 
+    // 字符串是 101 分类 / 102 名称 / 103 羽化参数标题，缺一个就整体失败。
     TriglavPlugInStringObject category = nullptr;
     TriglavPlugInStringObject name = nullptr;
     TriglavPlugInStringObject caption = nullptr;
-
-    bool ok = true;
-    LogLine("filter init: step 1 create strings");
-    if (ss->createWithStringIDProc(&category, 101, server->hostObject) != kTriglavPlugInAPIResultSuccess || !category) ok = false;
-    if (ss->createWithStringIDProc(&name, 102, server->hostObject) != kTriglavPlugInAPIResultSuccess || !name) ok = false;
-    if (ss->createWithStringIDProc(&caption, 103, server->hostObject) != kTriglavPlugInAPIResultSuccess || !caption) ok = false;
-    LogLine("filter init: strings category=%p name=%p caption=%p", (void*)category, (void*)name, (void*)caption);
-
-    if (ok) {
-        LogLine("filter init: step 2 set category/name");
-        if (fir->setFilterCategoryNameProc(server->hostObject, category, 'l') != kTriglavPlugInAPIResultSuccess) {
-            LogLine("filter init: set category failed");
-        }
-        if (fir->setFilterNameProc(server->hostObject, name, 'b') != kTriglavPlugInAPIResultSuccess) {
-            LogLine("filter init: set name failed");
-        }
-
-        LogLine("filter init: step 3 set preview/targets");
-        if (fir->setCanPreviewProc) {
-            fir->setCanPreviewProc(server->hostObject, kTriglavPlugInBoolFalse);
-        }
-
-        TriglavPlugInInt kinds[2] = {
-            kTriglavPlugInFilterTargetKindRasterLayerGrayAlpha,
-            kTriglavPlugInFilterTargetKindRasterLayerRGBAlpha
-        };
-        if (fir->setTargetKindsProc(server->hostObject, kinds, 2) != kTriglavPlugInAPIResultSuccess) {
-            LogLine("filter init: set target kinds failed");
-        }
-
-        // 羽化参数
-        LogLine("filter init: step 4 create property");
-        TriglavPlugInPropertyObject prop = nullptr;
-        if (ps->createProc(&prop) == kTriglavPlugInAPIResultSuccess && prop) {
-            int feather = g_state ? g_state->cfg.feather : 0;
-            bool itemOk = false;
-            if (ps->addItemProc) {
-                if (ps->addItemProc(prop, 1,
-                                    kTriglavPlugInPropertyValueTypeInteger,
-                                    kTriglavPlugInPropertyValueKindDefault,
-                                    kTriglavPlugInPropertyInputKindDefault,
-                                    caption, 'f') == kTriglavPlugInAPIResultSuccess) {
-                    itemOk = true;
-                } else {
-                    LogLine("filter init: add item failed");
-                }
-            } else {
-                LogLine("filter init: addItemProc missing");
-            }
-
-            if (itemOk) {
-                if (ps->setIntegerValueProc) ps->setIntegerValueProc(prop, 1, feather);
-                if (ps->setIntegerDefaultValueProc) ps->setIntegerDefaultValueProc(prop, 1, feather);
-                if (ps->setIntegerMinValueProc) ps->setIntegerMinValueProc(prop, 1, 0);
-                if (ps->setIntegerMaxValueProc) ps->setIntegerMaxValueProc(prop, 1, 100);
-            }
-
-            LogLine("filter init: step 5 set property + callback");
-            // 官方内置滤镜（Dust 等）成对设置 property 和 propertyCallback。
-            // 该回调是 v2 接口；宿主版本低于 2 或没有回调接口时，宁可不挂属性，
-            // 也不能让 CSP 之后调用空回调。
-            const bool canUseProperty = g_state && g_state->hostVersion >= 2;
-            if (itemOk && canUseProperty && fir->setPropertyProc && fir->setPropertyCallBackProc) {
-                fir->setPropertyProc(server->hostObject, prop);
-                fir->setPropertyCallBackProc(server->hostObject, FilterPropertyCallBack, g_state);
-            } else if (itemOk) {
-                LogLine("filter init: property callback unavailable, skip property");
-            }
-            LogLine("filter init: step 6 release property");
-            ps->releaseProc(prop);
-        } else {
-            LogLine("filter init: property create failed");
-        }
-    }
-
-    LogLine("filter init: step 8 release strings");
-    if (category) ss->releaseProc(category);
-    if (name) ss->releaseProc(name);
-    if (caption) ss->releaseProc(caption);
-
-    if (!ok) {
+    const bool stringsOk =
+        ss->createWithStringIDProc(&category, 101, server->hostObject) == kTriglavPlugInAPIResultSuccess &&
+        category &&
+        ss->createWithStringIDProc(&name, 102, server->hostObject) == kTriglavPlugInAPIResultSuccess &&
+        name &&
+        ss->createWithStringIDProc(&caption, 103, server->hostObject) == kTriglavPlugInAPIResultSuccess &&
+        caption;
+    if (!stringsOk) {
         LogLine("filter init: string resource missing (101/102/103)");
+        if (category) ss->releaseProc(category);
+        if (name) ss->releaseProc(name);
+        if (caption) ss->releaseProc(caption);
         return;
     }
+
+    if (fir->setFilterCategoryNameProc(server->hostObject, category, 'l') != kTriglavPlugInAPIResultSuccess) {
+        LogLine("filter init: set category failed");
+    }
+    if (fir->setFilterNameProc(server->hostObject, name, 'b') != kTriglavPlugInAPIResultSuccess) {
+        LogLine("filter init: set name failed");
+    }
+    // 推理要几十秒到几分钟，宿主预览会把同一轮重复跑，所以关掉预览。
+    if (fir->setCanPreviewProc) fir->setCanPreviewProc(server->hostObject, kTriglavPlugInBoolFalse);
+
+    TriglavPlugInInt kinds[2] = {
+        kTriglavPlugInFilterTargetKindRasterLayerGrayAlpha,
+        kTriglavPlugInFilterTargetKindRasterLayerRGBAlpha
+    };
+    if (fir->setTargetKindsProc(server->hostObject, kinds, 2) != kTriglavPlugInAPIResultSuccess) {
+        LogLine("filter init: set target kinds failed");
+    }
+
+    // 羽化参数：Integer + Default 的整数滑杆，0..100。
+    TriglavPlugInPropertyObject prop = nullptr;
+    if (ps->createProc(&prop) == kTriglavPlugInAPIResultSuccess && prop) {
+        const int feather = g_state ? g_state->cfg.feather : 0;
+        bool itemOk = false;
+        if (!ps->addItemProc) {
+            LogLine("filter init: addItemProc missing");
+        } else if (ps->addItemProc(prop, 1,
+                                   kTriglavPlugInPropertyValueTypeInteger,
+                                   kTriglavPlugInPropertyValueKindDefault,
+                                   kTriglavPlugInPropertyInputKindDefault,
+                                   caption, 'f') == kTriglavPlugInAPIResultSuccess) {
+            itemOk = true;
+        } else {
+            LogLine("filter init: add item failed");
+        }
+
+        if (itemOk) {
+            if (ps->setIntegerValueProc) ps->setIntegerValueProc(prop, 1, feather);
+            if (ps->setIntegerDefaultValueProc) ps->setIntegerDefaultValueProc(prop, 1, feather);
+            if (ps->setIntegerMinValueProc) ps->setIntegerMinValueProc(prop, 1, 0);
+            if (ps->setIntegerMaxValueProc) ps->setIntegerMaxValueProc(prop, 1, 100);
+        }
+
+        // 官方内置滤镜（Dust 等）成对设置 property 和 propertyCallback。
+        // 该回调是 v2 接口；宿主版本低于 2 或没有回调接口时，宁可不挂属性，
+        // 也不能让 CSP 之后调用空回调。
+        const bool canUseProperty = g_state && g_state->hostVersion >= 2;
+        if (itemOk && canUseProperty && fir->setPropertyProc && fir->setPropertyCallBackProc) {
+            fir->setPropertyProc(server->hostObject, prop);
+            fir->setPropertyCallBackProc(server->hostObject, FilterPropertyCallBack, g_state);
+        } else if (itemOk) {
+            LogLine("filter init: property callback unavailable, skip property");
+        }
+        ps->releaseProc(prop);
+    } else {
+        LogLine("filter init: property create failed");
+    }
+
+    ss->releaseProc(category);
+    ss->releaseProc(name);
+    ss->releaseProc(caption);
 
     // 该状态也用于 run 里拿配置
     *result = kTriglavPlugInCallResultSuccess;

@@ -1,6 +1,6 @@
 // 打包版自测：启动 dist 里的 OnnxRuntimeEngine，加载 dist/model，推理一次后停掉。
 // 用法：bundled_selftest.exe [distDir]
-#include "../bundled/plugin/ben3_core.h"
+#include "../plugin/ben3_core.h"
 #include "../bundled/plugin/server_process.h"
 
 #define WIN32_LEAN_AND_MEAN

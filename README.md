@@ -1,6 +1,6 @@
 # CSP 插件集合
 
-给 CLIP STUDIO PAINT EX 5.1.1.0 x64 用的滤镜/桥接插件集合，一个 git 仓库统一管理。插件彼此独立部署；三个滤镜共用源码级 `shared/` 层，并共用同一套宿主约束、构建环境和文档约定。
+给 CLIP STUDIO PAINT EX 5.1.1.0 x64 用的滤镜/桥接插件集合，一个 git 仓库统一管理。插件彼此独立部署；四个滤镜共用源码级 `shared/` 层（Ben3Cutout 只用 `sdk` 与 `host`），并共用同一套宿主约束、构建环境和文档约定；ColorBridge 不接共享层。
 
 ## 插件一览
 
@@ -12,7 +12,7 @@
 | `LutGrade` | `.cube` LUT 调色（3D/1D） | 滤镜 DLL，带自测 | 可用；分块处理大图，按钮选文件 + 强度，预览正常 |
 | `MixGrade` | LR 混色器风格（6 固定色相带的色相/饱和度/明度） | 滤镜 DLL，带自测 | 可用；分块处理大图，6 色相带与预览正常；点颜色暂未做 |
 
-版本号以各插件目录内 `.rc` 文件为唯一来源，本文件不重复。
+版本号以各插件目录内的版本头为唯一来源：四个滤镜是 `plugin/version.h`，ColorBridge 是 `bridge/plugin/version.h`；本文件不重复。
 
 ## 仓库结构
 
@@ -45,7 +45,7 @@ Plugins/
 | `shared/host/` | 分块引擎：图层解析、gather/scatter、选区混合、直写快路径、Start/Continue/End 协议、整图预处理路径 |
 | `shared/tests/` | 不加载 CSP 的 mock host 与分块引擎自测 |
 
-三个滤镜（LightGrade / LutGrade / MixGrade）全部走共享层，插件自己只保留滤镜算法与面板项表。Ben3Cutout 只用 `shared/sdk`，其余仍是自己的实现；ColorBridge 不接共享层。
+三个滤镜（LightGrade / LutGrade / MixGrade）的入口、日志与面板也全部走共享层，插件自己只保留滤镜算法与面板项表。Ben3Cutout 使用 `shared/sdk` 与 `shared/host`（图层解析、分块写回），入口与日志仍是自己的实现（它要读 JSON 配置并允许覆盖日志路径）；ColorBridge 不接共享层。
 
 分块引擎自测（不需要 CSP）：
 
@@ -84,6 +84,7 @@ shared\tests\build\host_selftest.exe
 
 跨插件：
 
+- `shared/README.md`：共享层边界、各目录职责与使用方。
 - `docs/plugin-dev.md`：CSP FilterPlugIn 开发经验——插件加载与 ABI、初始化顺序、属性面板、预览协议、像素读写、色彩、失败处理、崩溃坑速查、构建环境、分块引擎与 mock host。
 - `docs/reverse-engineering.md`：逆向方法——对象定位、动态验证手段、线程与消息编组、已排除方向、稳定性与记录规范。目前只有 ColorBridge 用到。
 - `docs/archive/`：顶层过程记录与事故复盘（结论已提炼进正文，这里只留证据）。
@@ -98,6 +99,6 @@ shared\tests\build\host_selftest.exe
 ## 未完成计划
 
 - 插件级遗留问题见各插件 `README.md` 的「已知限制」，不在这里重复维护。
-- `Ben3Cutout` 的外部服务版与打包版仍是两份源码，尚未收敛成「一个源 + `BEN3_BUNDLED` 开关 + 两个 DLL 目标」；它的分块读写也还没接 `shared/host`。
-- `Ben3Cutout` 与 `ColorBridge` 的 `.rc` 仍写 `CELSYS 5.1.2.0`，未统一成 `Lilith` + 各自版本（三个滤镜用 `Lilith 0.x` 已实测可加载，改这两处只需重新编译并确认菜单还在）。
+- `Ben3Cutout` 的入口与日志仍是自有实现，尚未接入 `shared/entry` / `shared/io`；接入前要先解决 JSON 配置与可配置日志路径。
+- `ColorBridge` 不接共享层，保持独立的逆向与管道结构。
 - 新增插件放在同级目录，并在本文件表格登记。

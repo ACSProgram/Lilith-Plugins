@@ -55,14 +55,14 @@ function Read-Text {
 }
 
 # 插件清单。
-# 三个滤镜的 .rc 位号就是插件版本，需要校验一致；
-# Ben3Cutout / ColorBridge 的 .rc 仍是固定兼容资源 5.1.2.0，暂不校验位号。
+# 所有插件的 .rc 位号就是插件版本，需要校验一致。
+# ColorBridge 的源码与资源在 bridge/plugin/ 下，版本头也放在那里。
 $plugins = @(
-    [pscustomobject]@{ Name = 'Ben3Cutout';  Rc = 'plugin/ben3_cutout.rc';          VersionFromRc = $false; UseTemplate = $true  }
-    [pscustomobject]@{ Name = 'ColorBridge'; Rc = 'bridge/plugin/csp_color_plugin.rc'; VersionFromRc = $false; UseTemplate = $false }
-    [pscustomobject]@{ Name = 'LightGrade';  Rc = 'plugin/grade.rc';                VersionFromRc = $true;  UseTemplate = $true  }
-    [pscustomobject]@{ Name = 'LutGrade';    Rc = 'plugin/lut.rc';                  VersionFromRc = $true;  UseTemplate = $true  }
-    [pscustomobject]@{ Name = 'MixGrade';    Rc = 'plugin/mixgrade.rc';             VersionFromRc = $true;  UseTemplate = $true  }
+    [pscustomobject]@{ Name = 'Ben3Cutout';  Rc = 'plugin/ben3_cutout.rc'; VersionHeader = 'plugin/version.h'; VersionFromRc = $true;  UseTemplate = $true  }
+    [pscustomobject]@{ Name = 'ColorBridge'; Rc = 'bridge/plugin/csp_color_plugin.rc'; VersionHeader = 'bridge/plugin/version.h'; VersionFromRc = $true;  UseTemplate = $false }
+    [pscustomobject]@{ Name = 'LightGrade';  Rc = 'plugin/grade.rc'; VersionHeader = 'plugin/version.h'; VersionFromRc = $true;  UseTemplate = $true  }
+    [pscustomobject]@{ Name = 'LutGrade';    Rc = 'plugin/lut.rc'; VersionHeader = 'plugin/version.h'; VersionFromRc = $true;  UseTemplate = $true  }
+    [pscustomobject]@{ Name = 'MixGrade';    Rc = 'plugin/mixgrade.rc'; VersionHeader = 'plugin/version.h'; VersionFromRc = $true;  UseTemplate = $true  }
 )
 
 # 插件 README 模板的章节顺序（Ben3 允许在「安装」后插「打包版」）。
@@ -148,7 +148,7 @@ foreach ($p in $plugins) {
     if ($null -eq $rc) {
         Add-Issue "$($p.Name)/$($p.Rc)" '版本资源文件缺失'
     } else {
-        $verHPath = Join-Path $dir 'plugin/version.h'
+        $verHPath = Join-Path $dir $p.VersionHeader
         $verH = Read-Text $verHPath
 
         $rcVer = $null
@@ -157,25 +157,25 @@ foreach ($p in $plugins) {
             $rcVer = '{0}.{1}.{2}' -f $rcMatch.Groups[1].Value, $rcMatch.Groups[2].Value, $rcMatch.Groups[3].Value
         } elseif ($rc -match 'FILEVERSION\s+LILITH_VERSION_COMMA') {
             if ($null -eq $verH) {
-                Add-Issue "$($p.Name)/$($p.Rc)" '.rc 引用 LILITH_VERSION_COMMA，但 plugin/version.h 不存在'
+                Add-Issue "$($p.Name)/$($p.VersionHeader)" '.rc 引用 LILITH_VERSION_COMMA，但版本头不存在'
             } else {
                 $comma = [regex]::Match($verH, 'LILITH_VERSION_COMMA\s+(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)')
                 if ($comma.Success) {
                     $rcVer = '{0}.{1}.{2}' -f $comma.Groups[1].Value, $comma.Groups[2].Value, $comma.Groups[3].Value
                 } else {
-                    Add-Issue "$($p.Name)/plugin/version.h" '没有可解析的 LILITH_VERSION_COMMA'
+                    Add-Issue "$($p.Name)/$($p.VersionHeader)" '没有可解析的 LILITH_VERSION_COMMA'
                 }
                 # version.h 内部三段式与四段式必须自洽
                 $short = [regex]::Match($verH, 'LILITH_VERSION_STRING\s+"(\d+\.\d+\.\d+)"')
                 $long = [regex]::Match($verH, 'LILITH_VERSION_STRING4\s+"(\d+\.\d+\.\d+\.\d+)"')
                 if (-not $short.Success -or -not $long.Success) {
-                    Add-Issue "$($p.Name)/plugin/version.h" '缺少 LILITH_VERSION_STRING 或 LILITH_VERSION_STRING4'
+                    Add-Issue "$($p.Name)/$($p.VersionHeader)" '缺少 LILITH_VERSION_STRING 或 LILITH_VERSION_STRING4'
                 } elseif ($null -ne $rcVer) {
                     if ($short.Groups[1].Value -ne $rcVer) {
-                        Add-Issue "$($p.Name)/plugin/version.h" ("LILITH_VERSION_STRING {0} 与 FILEVERSION {1} 不一致" -f $short.Groups[1].Value, $rcVer)
+                        Add-Issue "$($p.Name)/$($p.VersionHeader)" ("LILITH_VERSION_STRING {0} 与 FILEVERSION {1} 不一致" -f $short.Groups[1].Value, $rcVer)
                     }
                     if ($long.Groups[1].Value -ne ($rcVer + '.0')) {
-                        Add-Issue "$($p.Name)/plugin/version.h" ("LILITH_VERSION_STRING4 {0} 与 FILEVERSION {1}.0 不一致" -f $long.Groups[1].Value, $rcVer)
+                        Add-Issue "$($p.Name)/$($p.VersionHeader)" ("LILITH_VERSION_STRING4 {0} 与 FILEVERSION {1}.0 不一致" -f $long.Groups[1].Value, $rcVer)
                     }
                 }
             }

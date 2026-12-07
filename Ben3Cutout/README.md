@@ -6,9 +6,7 @@
 
 ## 当前状态
 
-**0.1.0**，可用。外部服务版与打包版各产出一个 DLL，可以并存。没有预览，推理期间 CSP 界面会卡住。
-
-> 二进制里的版本资源仍是官方滤镜模板的 `CELSYS 5.1.2.0`（历史原因），所以 DLL 属性里看不到 `0.1.0`。改成 `Lilith` + 自有版本留到共享层重构（阶段 4）一起做并冒烟验证。
+**0.1.1**，可用。外部服务版与打包版各产出一个 DLL，可以并存。没有预览，推理期间 CSP 界面会卡住。两个 DLL 的版本资源都是 `Lilith 0.1.1.0`。
 
 ## 功能 / 参数
 
@@ -124,6 +122,8 @@ PlugIn\PAINT\
 
 ## 实现要点
 
+- 插件壳（`DllMain`、`TriglavPluginCall` 分发、模块初始化、日志）仍是自己的实现：外部服务版要读 `Ben3Cutout.json`，日志路径可由配置覆盖，这些还没收进共享层。
+- 图层解析（源/目标、尺寸、通道序、灰度判定、选区校验）与分块写回（选区混合、进度、`End` 协议、直写快路径）来自 `shared/host`；黑白图的上采样只由本插件提供 `BlockApply` 回调。
 - 初始化顺序按 `PlugIn\PAINT` 里的官方滤镜（反汇编 Dust/GaussBlur 核对）：`hostVersion >= 1` 才继续 → 设置分类/名称 → 预览开关 → 目标图层类型 → 创建属性 → `setPropertyProc` → `setPropertyCallBackProc` → 释放属性。不调用 `setItemStoreValueProc`，也不调用 `setUseBlankImageProc`。
 - 原始图层按宿主图块读取并缩小到最长边不超过 1024，再执行一次 BEN3 推理；结果按宿主图块上采样写回。超大图不受固定像素数限制，但推理本身仍是单次 1024 边长输入。
 - 插件自带空闲卸载线程，不依赖服务端：默认最后一次推理后 10 分钟 `POST /unload`；每 30 秒检查一次（`idleUnloadMs` 调小时间隔也缩短）；推理与卸载共用一把锁；卸载失败 5 分钟后重试。
@@ -160,6 +160,17 @@ build\ben3_selftest.exe 127.0.0.1 18799
 build\compile_bundled_test.bat
 build\bundled_selftest.exe
 ```
+
+服务生命周期的手动排障程序（不在常规验证里，需要对应的 mock 端口）：
+
+```bat
+build\compile_manual_test.bat
+python test\mock_server.py 18767   &  build\unload_selftest.exe
+python test\mock_server.py 18768   &  build\idle_test.exe
+python test\mock_server.py 18769   &  build\terminate_test.exe
+```
+
+分别验证 `POST /unload` 契约、空闲线程到点卸载、退出时卸载。三者把 `plugin\ben3_cutout.cpp` 直接编进测试程序，所以构建脚本里要一起编 `shared\host` 并加 `/D_WINDOWS`（SDK 靠 `_WINDOWS` 选导出宏）。
 
 ## 日志
 

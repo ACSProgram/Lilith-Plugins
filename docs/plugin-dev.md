@@ -6,7 +6,7 @@
 
 - `PlugIn\PAINT` 下的 DLL 在 CSP 启动时全部加载，不需要点滤镜菜单。把 DLL 放进该目录，机制上等于启动即进入进程。
 - 滤镜插件只导出一个 `TriglavPluginCall`。文件插件 `.cfpi` 导出 `FPWFilePlugInEntryPoint`。
-- **DLL 必须带 `VERSIONINFO` 资源，否则会被拒绝；具体位号不敏感。** 本仓库三个滤镜用 `Lilith 0.x.y.0`、Ben3Cutout 与 ColorBridge 用 `CELSYS 5.1.2.0`，都能被加载。官方滤镜额外带 CELSYS 数字签名，但那是官方特征，不是加载前提。
+- **DLL 必须带 `VERSIONINFO` 资源，否则会被拒绝；具体位号不敏感。** 本仓库五个插件都用 `Lilith 0.x`，历史版本用 `CELSYS 5.1.2.0` 也能被加载。官方滤镜额外带 CELSYS 数字签名，但那是官方特征，不是加载前提。
 - 真实 ABI 分三层看，别混为一谈：
 
   ```text
@@ -42,6 +42,7 @@
   - `Decimal + Default`：滑杆。
   - `Decimal + PushButton`：按钮。
   - `Enumeration + Default`：下拉（MixGrade 的 6 色相带在用）。
+  - `Integer + Default`：整数滑杆（Ben3Cutout 的羽化在用，同样要给 min/max）。
 - **未验证**：`Boolean + Default`（勾选）在 SDK 头里有定义，但本仓库生产代码零使用；`String` 控件宿主行为也未验证。两者都不要在没有实测前加回生产代码。
 - `PushButton` 必须给 min/max，否则构建面板阶段宿主直接崩。
 - 挂载 `setPropertyProc` / `setPropertyCallBackProc` 需要 `hostVersion >= 2`；不满足时插件应放弃注册而不是挂一个空回调。
@@ -59,7 +60,7 @@
 - 参数回调可能在 `processProc(End)` 内重入。属性变更返回 `Modify` 可触发宿主重启；只在同一处理 pass 内合并重复滑杆通知，每次 `Restart` 开始新 pass 时重置合并状态。按钮通知需单独处理，避免被合并后延迟到宿主退出对话框才执行。
 - 在 `Continue` 阶段收到 `Exit` / `Restart` 时直接结束或重跑本轮，**不要再补发 `End`**，否则宿主可能把预览阶段当成确认完成，对话框被关闭。
 - 重跑循环要有上限（例如 64 次）：宿主若持续返回 `Restart`，裸 `for(;;)` 会一直转。超限记日志并按成功返回。
-- 三个滤镜的这套协议已收进 `shared/host`：`BeginRun` 只负责首轮 `Start`，`RunBlockPass` / `RunPreparedPass` 负责块循环与 `End`，`RunPassLoop` 负责重入保护与 Restart 上限。改协议时先改这里，不要在插件里再复制一份。
+- 三个滤镜的这套协议已收进 `shared/host`：`BeginRun` 只负责首轮 `Start`，`RunBlockPass` / `RunPreparedPass` 负责块循环与 `End`，`RunPassLoop` 负责重入保护与 Restart 上限。Ben3Cutout 只复用 `ResolveLayerPair` / `RunBlockPass`，`Start` 仍由插件自己发。改协议时先改这里，不要在插件里再复制一份。
 - 每块处理完立刻 `updateDestinationOffscreenRect`，预览才能按块刷新，而不是等整图算完。
 - 分块输出应与整图参考路径对比，并在非整齐块尺寸下验证坐标相关抖动相位连续；测性能时使用高精度单调时钟，避免毫秒计时器分辨率掩盖差异。
 
@@ -123,6 +124,8 @@
 - 插件的 `compile*.bat` 只声明 `BP_*`（DLL）或 `BE_*`（exe）参数，实际 `cl` 命令行在 `tools/build_plugin.bat` / `tools/build_exe.bat`。新增构建目标照这个写，不要复制 `cl` 命令。ColorBridge 例外：只共用 `vcenv.bat`，`cl` 行留在自己的脚本里。
 - `call vcvars64.bat` 之前先 `set "PATH=%SystemRoot%\System32;%SystemRoot%;%PATH%"`：agent shell 的 PATH 可能不含 System32，vcvars 靠 `reg`/`where` 探测 SDK 会静默失败，症状是找不到 `crtdbg.h` / `winapifamily.h` / `kernel32.lib` / `rc.exe`。
 - `cl` 必须加 `/utf-8`，否则中文注释会让 MSVC 解析报错。
+- 任何**包含 SDK 头**的 exe 构建（把插件 `.cpp` 编进测试程序）都必须加 `/D_WINDOWS`：`TriglavPlugInExtern.h` 用 `_WINDOWS` 选导出宏，缺了就落到 GCC 分支，报 `visibility` 未定义。`build_plugin.bat` 已带，`build_exe.bat` 默认不带，需在 `BE_DEFINES` 里补。
+- 插件源码把 `shared/host` 编进来时，exe 测试程序也要一起编 `..\shared\host\lilith_host.cpp`，否则链接缺符号。
 - 警告级别 `/W4`，不加 `/WX`：插件源码保持零警告，出现警告就改代码。测试程序用 `fopen` 读写临时文件，`build_exe.bat` 额外开 `_CRT_SECURE_NO_WARNINGS`；插件构建不开这个宏。
 - `.bat` 只用 ASCII 注释，`rc.exe` 与它 include 的文件也一样：两者都按本地代码页读文件，UTF-8 中文注释会打乱命令或吞掉换行。`.rc` 的中文界面串靠 `#pragma code_page(65001)`。
 - `rc.exe` 不自动搜索 `.rc` 所在目录，`build_plugin.bat` 已补 `/i`，否则 `#include "version.h"` 找不到。
@@ -139,14 +142,15 @@
 | `shared/host` | 图层解析、分块 gather/scatter、选区混合、直写快路径、整图预处理、`Start/Continue/End` 协议 | 滤镜算法、参数面板语义 |
 | `shared/tests` | mock host 与分块引擎自测（不加载 CSP） | 生产代码 |
 
-- 插件通过 `lilith::Hooks()` 提供 `moduleId` / 组件名 / 版本 / 状态工厂 / 两个滤镜回调；入口函数与 `DllMain` 由 `shared/entry` 提供，插件里不要再写一遍。
-- 版本号只有一个来源：插件 `plugin/version.h` 的 `LILITH_VERSION_COMMA`，`.rc` 与源码都 include 它。`tools/check_docs.ps1` 校验它、README、CHANGELOG 三者一致。
+- 插件通过 `lilith::Hooks()` 提供 `moduleId` / 组件名 / 版本 / 状态工厂 / 两个滤镜回调；入口函数与 `DllMain` 由 `shared/entry` 提供，插件里不要再写一遍。Ben3Cutout 是例外：它保留自己的入口与日志（要读 JSON 配置、允许覆盖日志路径），只把 `lilith::LogLine` 转发到自有日志。
+- 版本号只有一个来源：插件 `plugin/version.h` 的 `LILITH_VERSION_COMMA`（ColorBridge 在 `bridge/plugin/version.h`），`.rc` 与源码都 include 它。`tools/check_docs.ps1` 校验它、README、CHANGELOG 三者一致。
 - 加共享层代码的前提是至少两个插件真在用；只服务一个插件的逻辑留在插件里。
 
 ## 10. 分块引擎与 mock host
 
-`shared/host/lilith_host.h` 是三个滤镜共用的分块层：
+`shared/host/lilith_host.h` 是四个滤镜共用的分块层（Ben3Cutout 只用 `ResolveLayerPair` / `EnumerateBlocks` / `RunBlockPass`）：
 
+- `EnumerateBlocks`：枚举 offscreen 对象在某个矩形内的块，块矩形已与该矩形求交。宿主返回的块以传入的 `pos` 为左上角，缓冲下标也用同一个原点（`shared/tests` 的 mock host 按此口径实现）。
 - `ResolveLayerPair`：读源/目标图层、尺寸、通道序与通道下标、选区；灰度判定以源图层为准。
 - `RunBlockPass`：逐块 gather → `BlockApply` → scatter，处理选区混合、alpha 不动、`updateDestinationOffscreenRect`、进度与 `End`。
 - `RunPreparedPass`：先把源层 gather 成整图缓冲，调用一次 `PrepareBuffer`，再分块 scatter；LightGrade 的局部效果走这条。

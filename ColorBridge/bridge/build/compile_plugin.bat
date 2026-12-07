@@ -6,7 +6,7 @@ rem VS discovery and the System32 PATH fix live in the repo-level tools\vcenv.ba
 call "%~dp0..\..\..\tools\vcenv.bat"
 if errorlevel 1 exit /b 1
 if not exist "bridge\build\plugin" mkdir "bridge\build\plugin"
-rc /nologo /fo "bridge\build\plugin\csp_color_plugin.res" "bridge\plugin\csp_color_plugin.rc"
+rc /nologo /i "bridge\plugin" /fo "bridge\build\plugin\csp_color_plugin.res" "bridge\plugin\csp_color_plugin.rc"
 if errorlevel 1 goto fail
 cl /nologo /utf-8 /LD /O2 /EHsc /DNDEBUG ^
   /Fo:"bridge\build\plugin\csp_color_plugin.obj" ^

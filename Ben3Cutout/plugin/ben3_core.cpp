@@ -992,6 +992,22 @@ bool EnsureBen3Loaded(const Ben3Config& cfg, const std::wstring& dllDir,
     return false;
 }
 
+bool Ben3Health(const Ben3Config& cfg, int timeoutMs, std::wstring& err) {
+    err.clear();
+    std::vector<uint8_t> resp;
+    int code = 0;
+    bool timedOut = false;
+    if (!HttpRequest(cfg, L"GET", L"/health", nullptr, nullptr, timeoutMs, resp, code, err, timedOut)) {
+        err = timedOut ? L"健康检查超时" : (L"健康检查连接失败: " + err);
+        return false;
+    }
+    if (code != 200) {
+        err = L"健康检查返回 HTTP " + std::to_wstring(code);
+        return false;
+    }
+    return true;
+}
+
 bool UnloadBen3(const Ben3Config& cfg, std::wstring& err, int timeoutMs) {
     err.clear();
     const std::string body = "{\"name\":\"BEN3\"}";

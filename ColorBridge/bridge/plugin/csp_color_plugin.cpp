@@ -1,6 +1,6 @@
 // CSPColorBridge —— 放进 PlugIn\PAINT 的常驻插件 DLL
 // 不让 CSP 注册滤镜：TriglavPluginCall 对 0x101 返回成功实例，CSP 跳过滤镜注册但 DLL 保持加载。
-// 必须在同一目录放 csp_color_plugin.rc（版本资源 5.1.2.0 / CELSYS），否则过不了插件校验。
+// 必须在同一目录放 csp_color_plugin.rc（版本资源，位号见 bridge/plugin/version.h），否则过不了插件校验。
 // 对外提供命名管道 \\.\pipe\CSPMainColorBridgeV4（JSON Lines）。
 //
 // 2026-12-05 v6：

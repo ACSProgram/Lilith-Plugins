@@ -1,8 +1,9 @@
 #include <windows.h>
+#include "version.h"
 
 1 VERSIONINFO
-FILEVERSION 5,1,2,0
-PRODUCTVERSION 5,1,2,0
+FILEVERSION LILITH_VERSION_COMMA
+PRODUCTVERSION LILITH_VERSION_COMMA
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -13,14 +14,14 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "CELSYS,Inc."
+            VALUE "CompanyName", "Lilith"
             VALUE "FileDescription", "CSP Color Bridge"
-            VALUE "FileVersion", "5.1.2.0"
+            VALUE "FileVersion", LILITH_VERSION_STRING4
             VALUE "InternalName", "CSPColorBridge"
-            VALUE "LegalCopyright", "(C) CELSYS,Inc. All Rights Reserved."
+            VALUE "LegalCopyright", "(C) Lilith"
             VALUE "OriginalFilename", "CSPColorBridge.dll"
             VALUE "ProductName", "CSP Color Bridge"
-            VALUE "ProductVersion", "5.1.2.0"
+            VALUE "ProductVersion", LILITH_VERSION_STRING4
         END
     END
     BLOCK "VarFileInfo"

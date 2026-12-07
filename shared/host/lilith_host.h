@@ -55,6 +55,13 @@ struct LayerPair {
 // 宿主是否选中了图层蒙版。接口缺失按“未选中”处理。
 bool IsLayerMaskSelected(TriglavPlugInServer* server);
 
+// 枚举 offscreen 对象在 bounds 内的块，块矩形已与 bounds 求交（丢弃空块）。
+// 读块失败或块数异常时写 err 并返回 false；块数为 0 时返回 true 且 out 为空。
+// 返回的矩形可能比真实块小，引擎据此把它的 l/t 当作 getBlockImageProc 的 pos：
+// 宿主返回的块以 pos 为左上角，缓冲下标也用同一个原点（mock host 按此口径实现）。
+bool EnumerateBlocks(TriglavPlugInOffscreenObject object, TriglavPlugInOffscreenService* os,
+                     const RectI& bounds, std::vector<RectI>* out, std::wstring* err);
+
 // 读取源/目标图层、尺寸、通道序与选区。失败时写 err 并返回 false。
 bool ResolveLayerPair(TriglavPlugInServer* server, LayerPair* out, std::wstring* err);
 

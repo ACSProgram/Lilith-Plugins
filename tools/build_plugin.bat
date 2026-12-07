@@ -11,7 +11,8 @@ rem   BP_RC        resource script; omit for no version resource
 rem   BP_LIBS      extra link libraries, e.g. user32.lib comdlg32.lib
 rem   BP_DEFINES   extra preprocessor defines, e.g. /DBEN3_BUNDLED
 rem   BP_INCLUDES  extra include directories (shared layers are always added)
-rem   BP_SHARED    shared layers to compile, default "io entry props"; Ben3 uses "io"
+rem   BP_SHARED    shared layers to compile, default "io entry props"; Ben3 keeps its own
+rem                entry/io and uses "host" only
 
 setlocal enabledelayedexpansion
 
@@ -43,9 +44,10 @@ if /i not "%BP_SHARED%"=="none" (
 set "RES_ARG="
 if defined BP_RC (
     rem rc does not search the .rc file's own directory by default; add it so
-    rem "#include ""version.h""" next to the .rc resolves.
+    rem "#include ""version.h""" next to the .rc resolves. Bundled Ben3 keeps its
+    rem .rc under bundled\plugin but shares plugin\version.h, so add "plugin" too.
     for %%f in ("%BP_RC%") do set "RC_DIR=%%~dpf"
-    rc /nologo /i "%RC_DIR%" /fo "%BP_OUTDIR%\%BP_NAME%.res" "%BP_RC%"
+    rc /nologo /i "%RC_DIR%" /i "plugin" /fo "%BP_OUTDIR%\%BP_NAME%.res" "%BP_RC%"
     if errorlevel 1 goto fail
     set "RES_ARG=%BP_OUTDIR%\%BP_NAME%.res"
 )

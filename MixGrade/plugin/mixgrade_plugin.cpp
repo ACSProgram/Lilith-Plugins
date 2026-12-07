@@ -204,7 +204,9 @@ lilith::PassOutcome RunOnce(RunCtx& c, bool callStart) {
     ReadParams(server, st, &got);
     const MixerParams params = st->params;
     const auto t0 = std::chrono::steady_clock::now();
-    lilith::LogLine("prepare: got=%d band=%d neutral=%d", got, st->selectedBand, params.IsNeutral() ? 1 : 0);
+    // 正常情况下 4 项（颜色 + 3 个滑杆）都能读到；读不全时留一条线索，
+    // 免得每个 pass 都写一行日志把预览期间的文件刷满。
+    if (got < 4) lilith::LogLine("params incomplete: got=%d band=%d", got, st->selectedBand);
 
     // 不因 neutral 跳过像素处理：复位后必须把源像素重新写回目标，
     // 否则预览会停留在上一轮的调整结果。neutral 时核心是恒等，成本只是拷贝。

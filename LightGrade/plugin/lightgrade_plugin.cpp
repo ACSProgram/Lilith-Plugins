@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <new>
 #include <string>
 
@@ -130,24 +129,9 @@ void ReadParams(TriglavPlugInServer* server, GradeParams& p, int* gotOut) {
 
     TriglavPlugInPropertyService* ps = server->serviceSuite.propertyService;
     *gotOut = ReadParamsFrom(ps, prop, p);
-
-    // 读不全时逐项打印返回码，定位是「项不存在」还是「值读不出」
-    if (*gotOut < kSliderCount && ps && ps->getDecimalValueProc) {
-        char codes[128] = {};
-        size_t pos = 0;
-        for (int key = kPropBrightness; key <= kPropDehaze; key++) {
-            TriglavPlugInDouble v = 0.0;
-            const TriglavPlugInInt rc = ps->getDecimalValueProc(&v, prop, key);
-            pos += (size_t)snprintf(codes + pos, sizeof(codes) - pos, "%d:%ld ", key, (long)rc);
-            if (pos >= sizeof(codes) - 16) break;
-        }
-        lilith::LogLine("decimal read codes %s", codes);
-        if (ps->getDecimalDefaultValueProc) {
-            TriglavPlugInDouble dv = -1.0;
-            const TriglavPlugInInt rc = ps->getDecimalDefaultValueProc(&dv, prop, kPropExposure);
-            lilith::LogLine("exposure default rc=%ld v=%.2f", (long)rc, (double)dv);
-        }
-    }
+    // 正常应读满 14 项；读不全说明属性对象和面板项对不上，留一条线索就好，
+    // 不要每个 pass 都把 14 个返回码刷进日志。
+    if (*gotOut < kSliderCount) lilith::LogLine("decimal params incomplete: got=%d", *gotOut);
 }
 
 void ApplyResetOverrides(PluginState* st, GradeParams& params) {

@@ -31,7 +31,7 @@
 | 路径 | 说明 |
 | --- | --- |
 | `bridge/plugin/csp_color_plugin.cpp` | 插件形态源码（含 `TriglavPluginCall` 导出） |
-| `bridge/plugin/csp_color_plugin.rc` | 版本资源（5.1.2.0 / CELSYS），过插件校验必需 |
+| `bridge/plugin/csp_color_plugin.rc` | 版本资源，过插件校验必需；位号只在 `bridge/plugin/version.h` 定义 |
 | `bridge/build/compile_plugin.bat` | 编译插件，输出 `bridge/build/plugin/CSPColorBridge.dll` |
 | `bridge/src/csp_main_color_bridge.cpp` | 注入形态源码 |
 | `bridge/build/compile_bridge.bat` | 编译注入版 |
@@ -86,7 +86,7 @@ python research\tools\inject.py bridge\build\csp_main_color_bridge.dll
 
 ## 5. 插件形态的关键点
 
-- **过校验**：`PlugIn\PAINT` 下的 DLL 在 CSP 启动时全部加载。校验只看版本资源（5.1.2.0 / CELSYS）；没有版本资源会被拒绝。
+- **过校验**：`PlugIn\PAINT` 下的 DLL 在 CSP 启动时全部加载。校验只看「有没有版本资源」，位号不敏感；没有版本资源会被拒绝。
 - **按成功初始化**：`TriglavPluginCall(int* status, void** instance, uint32_t command, void* host)` 的 `0x101`（创建实例）写 `*instance` 为一块 0x40 字节不透明实例、`*status = 0`，不注册任何滤镜；`0x102` 释放；其余命令（含 `0x201` 滤镜注册）按成功返回、不做任何事。滤镜列表不会多出项目。
 - **启动提示框（已解决）**：正版插件在 `0x101` 里先向宿主查询接口版本，版本不满足就写 `*status = -1`；CSP 对 `-1` 统一走“插件不适用于当前 PAINT”分支，弹“只有 PAINT 的最新版才能使用下列文件名的插件”。我们之前为跳过注册一直返回 `-1`，所以每次启动必弹；改成成功初始化后提示消失（2026-12-05 实机验证）。插件目录里放空文件 `CSPColorBridge.refuse_init` 可退回 `-1` 的旧行为。
 - **不碰主窗口过程**：只读地读主窗口所属线程号，不改 `GWLP_WNDPROC`、不改窗口样式/属性、不给窗口挂自己的消息号。CSP 的窗口过程链由它自己和 comctl32 管理，插件不参与。

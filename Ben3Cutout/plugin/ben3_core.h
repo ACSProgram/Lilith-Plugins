@@ -64,6 +64,9 @@ std::vector<uint8_t> EncodeBmp24(const uint8_t* rgb, int w, int h);
 void ResetBen3LoadedFlag();
 bool EnsureBen3Loaded(const Ben3Config& cfg, const std::wstring& dllDir,
                       Ben3Status& st, std::wstring& err);
+
+// 只探测 HTTP 服务是否可达（GET /health 返回 200），不判断模型是否已加载。
+bool Ben3Health(const Ben3Config& cfg, int timeoutMs, std::wstring& err);
 // 显式让服务端卸载 BEN3；成功或本来就没加载都返回 true。
 // timeoutMs 默认 5000；进程退出路径可传更短，避免服务端不在时拖住关闭。
 bool UnloadBen3(const Ben3Config& cfg, std::wstring& err, int timeoutMs = 5000);

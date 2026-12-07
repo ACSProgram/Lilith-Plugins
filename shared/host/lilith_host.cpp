@@ -296,6 +296,19 @@ bool IsLayerMaskSelected(TriglavPlugInServer* server) {
     return selected != kTriglavPlugInBoolFalse;
 }
 
+bool EnumerateBlocks(TriglavPlugInOffscreenObject object, TriglavPlugInOffscreenService* os,
+                     const RectI& bounds, std::vector<RectI>* out, std::wstring* err) {
+    if (!out || !err) return false;
+    out->clear();
+    err->clear();
+    if (!object || !os) {
+        *err = L"图层分块接口不可用";
+        return false;
+    }
+    ReadImageLayout(object, os, bounds, out, err);
+    return err->empty();
+}
+
 bool ResolveLayerPair(TriglavPlugInServer* server, LayerPair* out, std::wstring* err) {
     *out = LayerPair{};
     if (!err) return false;
