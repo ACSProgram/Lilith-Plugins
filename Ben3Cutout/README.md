@@ -154,7 +154,12 @@ python test\mock_server.py 18799
 build\ben3_selftest.exe 127.0.0.1 18799
 ```
 
-打包版另有 `build\bundled_selftest.exe`（验证打包服务进程的启动/停止）。
+打包版另有 `bundled_selftest.exe`（验证打包服务进程的启动、推理与停止），需要先 `build\compile_bundled.bat` 产出 `dist\`：
+
+```bat
+build\compile_bundled_test.bat
+build\bundled_selftest.exe
+```
 
 ## 日志
 

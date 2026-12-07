@@ -2,4 +2,5 @@
 *.obj
 *.pdb
 *.ilk
+*.log
 __pycache__/

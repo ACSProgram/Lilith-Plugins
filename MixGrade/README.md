@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-**0.1.3**，可用。分块处理大图，6 色相带与预览正常，支持选区与灰度图层。点颜色已移除，暂不做。
+**0.1.4**，可用。分块处理大图，6 色相带与预览正常，支持选区与灰度图层。点颜色已移除，暂不做。
 
 ## 功能 / 参数
 
@@ -27,7 +27,7 @@
 build\compile.bat
 ```
 
-产物 `build\plugin\MixGrade.dll`。
+产物 `build\plugin\MixGrade.dll`。`cl` 命令行在 `..\tools\build_plugin.bat`，VS 路径由 `..\tools\vcenv.bat` 自动探测，换机器一般不用改。
 
 ## 安装
 
@@ -46,6 +46,7 @@ build\compile.bat
 
 ## 实现要点
 
+- 插件壳（`DllMain`、`TriglavPluginCall` 分发、模块状态、日志、属性面板构建与回调门控）来自 `shared/io` / `shared/entry` / `shared/props`；本节只写这个插件独有的部分。
 - 逐块 `getBlockImageProc` 读源、写目标，每块处理完立刻 `updateDestinationOffscreenRect`，预览按块刷新。
 - 无选区、源与目标都是 RGBA 直排时，源块整段拷进目标块就地计算，省掉一次 gather/scatter；选区、灰度、通道重排仍走中间缓冲。
 - 色相权重、色相偏移、饱和度/曝光增益按当次参数预计算成 2048 段色相表（线性插值），每像素不再做 cos/sin/pow；参数不变时表在线程内复用。
@@ -78,7 +79,7 @@ build\mixgrade_selftest.exe
 %LOCALAPPDATA%\Lilith-MixGrade.log
 ```
 
-记录初始化、每个 pass 的参数读取情况、复位请求和单次运行耗时。
+记录初始化、每个 pass 的参数读取情况、复位请求和单次运行耗时；每行带本地日期与毫秒，单文件超过 8 MB 时滚到 `Lilith-MixGrade.log.1`。
 
 ## 文档索引
 

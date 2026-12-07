@@ -47,6 +47,7 @@
 - 挂载 `setPropertyProc` / `setPropertyCallBackProc` 需要 `hostVersion >= 2`；不满足时插件应放弃注册而不是挂一个空回调。
 - 一般不要在属性回调里回写属性值。返回 `Modify` 会请求宿主重新处理属性或滤镜。若运行中收到连续值通知，应合并同一轮请求，避免每个通知都触发重启。按钮动作需要独立保留其重启请求，不能被滑杆通知的合并逻辑吞掉。
 - **`Start` 阶段收到的值变更通知不算用户编辑**：宿主在 `Start` 时会校验当前 property 对象并触发一次回调，把它当编辑会请求一次多余的重启。回调里要用「已有实际参数 + 当前不处于 `Start`」双条件挡掉。
+- 三个滤镜已把这套判定收进 `shared/props`：`LiveEditAllowed(state)` 挡 Start 与未就绪，`RequestModify(state, result)` 做同轮合并，`ForceModify(state, result)` 给按钮与枚举切换用（不参与合并）。新插件不要自己再写一遍条件表达式。
 - 复位类按钮可以回写属性值，但只限按钮回调内、且必须用 state 标记屏蔽同步重入的值变更通知（LightGrade 与 MixGrade 都这么做）。不要把这个做法扩展到 `FilterRun`，也不要改用 `setItemStoreValueProc`。
 - 通知回调可能在宿主属性通知栈内重入，不要在回调里再调用属性服务读取值；在滤镜运行阶段读取。
 - 当前属性值在 `ProcessStateStart` 后读取。Ben3Cutout 在 Start 前读到的是默认值，即使 getter 返回成功；跨插件不要把初始化时或 Start 前的值当成用户当前值。
@@ -113,10 +114,26 @@
 | 插件不加载、提示「只有最新版才能使用」 | 缺 `VERSIONINFO` 资源，或没有导出 `TriglavPluginCall` |
 | 栈溢出 0xC00000FD | 子类化了 CSP 主窗口 WndProc，见 `docs/reverse-engineering.md` 第 4 节 |
 
-## 9. 构建环境
+## 9. 构建环境与共享层
 
-- Windows x64 + MSVC，编译脚本是 `.bat`，内部调 `vcvars64.bat`；换机器要改脚本里的 VS 路径。
-- `call vcvars64.bat` 之前先 `set "PATH=%SystemRoot%\System32;%PATH%"`：agent shell 的 PATH 可能不含 System32，vcvars 靠 `reg`/`where` 探测 SDK 会静默失败，症状是找不到 `crtdbg.h` / `winapifamily.h` / `kernel32.lib` / `rc.exe`。
+- Windows x64 + MSVC，编译脚本是 `.bat`。`tools/vcenv.bat` 用 `vswhere -latest -requires ...VC.Tools.x86.x64` 探测 VS，失败回落到 `VSINSTALLDIR`，再回落到固定路径；换机器不用改脚本。
+- 插件的 `compile*.bat` 只声明 `BP_*`（DLL）或 `BE_*`（exe）参数，实际 `cl` 命令行在 `tools/build_plugin.bat` / `tools/build_exe.bat`。新增构建目标照这个写，不要复制 `cl` 命令。ColorBridge 例外：只共用 `vcenv.bat`，`cl` 行留在自己的脚本里。
+- `call vcvars64.bat` 之前先 `set "PATH=%SystemRoot%\System32;%SystemRoot%;%PATH%"`：agent shell 的 PATH 可能不含 System32，vcvars 靠 `reg`/`where` 探测 SDK 会静默失败，症状是找不到 `crtdbg.h` / `winapifamily.h` / `kernel32.lib` / `rc.exe`。
 - `cl` 必须加 `/utf-8`，否则中文注释会让 MSVC 解析报错。
-- 各插件附带的 `sdk/TriglavPlugInSDK` 是 CELSYS 官方头文件，只读参考，不要改。
+- 警告级别 `/W4`，不加 `/WX`：插件源码保持零警告，出现警告就改代码。测试程序用 `fopen` 读写临时文件，`build_exe.bat` 额外开 `_CRT_SECURE_NO_WARNINGS`；插件构建不开这个宏。
+- `.bat` 只用 ASCII 注释，`rc.exe` 与它 include 的文件也一样：两者都按本地代码页读文件，UTF-8 中文注释会打乱命令或吞掉换行。`.rc` 的中文界面串靠 `#pragma code_page(65001)`。
+- `rc.exe` 不自动搜索 `.rc` 所在目录，`build_plugin.bat` 已补 `/i`，否则 `#include "version.h"` 找不到。
+- `shared/sdk/TriglavPlugInSDK` 是 CELSYS 官方头文件，全仓唯一一份，只读参考，不要改。
 - 共享层只能源码级复用（编进各插件），不产出 helper DLL——CSP 会把 `PlugIn\PAINT` 下每个 DLL 当插件扫描。
+
+### 共享层边界
+
+| 层 | 负责 | 不负责 |
+| --- | --- | --- |
+| `shared/io` | 模块实例、DLL 目录、日志（时间戳 + 8 MB 轮转）、UTF-8 转换 | 业务日志内容 |
+| `shared/entry` | `DllMain`、`TriglavPluginCall` 分发、模块初始化/终止、`FilterTerminate` 日志 | 滤镜逻辑、面板 |
+| `shared/props` | 声明式建面板（`PropItem` 表）、`PanelState` 门控（`LiveEditAllowed` / `RequestModify` / `ForceModify`） | 具体控件的业务语义 |
+
+- 插件通过 `lilith::Hooks()` 提供 `moduleId` / 组件名 / 版本 / 状态工厂 / 两个滤镜回调；入口函数与 `DllMain` 由 `shared/entry` 提供，插件里不要再写一遍。
+- 版本号只有一个来源：插件 `plugin/version.h` 的 `LILITH_VERSION_COMMA`，`.rc` 与源码都 include 它。`tools/check_docs.ps1` 校验它、README、CHANGELOG 三者一致。
+- 加共享层代码的前提是至少两个插件真在用；只服务一个插件的逻辑留在插件里。

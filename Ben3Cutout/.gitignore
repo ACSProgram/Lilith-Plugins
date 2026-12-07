@@ -3,6 +3,7 @@
 !/build/compile.bat
 !/build/compile_test.bat
 !/build/compile_bundled.bat
+!/build/compile_bundled_test.bat
 
 # 打包产物（体积大，不进仓库）
 /dist/

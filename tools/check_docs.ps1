@@ -141,22 +141,54 @@ foreach ($p in $plugins) {
     }
 
     # E
+    # .rc 现在用 version.h 的宏（LILITH_VERSION_COMMA），先解析宏再比对，
+    # 并额外校验 version.h 本身与 README 一致 —— 否则「唯一来源」只是空话。
     $rcPath = Join-Path $dir $p.Rc
     $rc = Read-Text $rcPath
     if ($null -eq $rc) {
         Add-Issue "$($p.Name)/$($p.Rc)" '版本资源文件缺失'
     } else {
+        $verHPath = Join-Path $dir 'plugin/version.h'
+        $verH = Read-Text $verHPath
+
+        $rcVer = $null
         $rcMatch = [regex]::Match($rc, 'FILEVERSION\s+(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)')
-        if (-not $rcMatch.Success) {
-            Add-Issue "$($p.Name)/$($p.Rc)" '没有 FILEVERSION（CSP 会拒绝加载）'
-        } elseif ($p.VersionFromRc) {
+        if ($rcMatch.Success) {
             $rcVer = '{0}.{1}.{2}' -f $rcMatch.Groups[1].Value, $rcMatch.Groups[2].Value, $rcMatch.Groups[3].Value
-            if ($null -ne $readmeVersion -and $rcVer -ne $readmeVersion) {
-                Add-Issue "$($p.Name)" (".rc FILEVERSION {0} 与 README 版本 {1} 不一致" -f $rcVer, $readmeVersion)
+        } elseif ($rc -match 'FILEVERSION\s+LILITH_VERSION_COMMA') {
+            if ($null -eq $verH) {
+                Add-Issue "$($p.Name)/$($p.Rc)" '.rc 引用 LILITH_VERSION_COMMA，但 plugin/version.h 不存在'
+            } else {
+                $comma = [regex]::Match($verH, 'LILITH_VERSION_COMMA\s+(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)')
+                if ($comma.Success) {
+                    $rcVer = '{0}.{1}.{2}' -f $comma.Groups[1].Value, $comma.Groups[2].Value, $comma.Groups[3].Value
+                } else {
+                    Add-Issue "$($p.Name)/plugin/version.h" '没有可解析的 LILITH_VERSION_COMMA'
+                }
+                # version.h 内部三段式与四段式必须自洽
+                $short = [regex]::Match($verH, 'LILITH_VERSION_STRING\s+"(\d+\.\d+\.\d+)"')
+                $long = [regex]::Match($verH, 'LILITH_VERSION_STRING4\s+"(\d+\.\d+\.\d+\.\d+)"')
+                if (-not $short.Success -or -not $long.Success) {
+                    Add-Issue "$($p.Name)/plugin/version.h" '缺少 LILITH_VERSION_STRING 或 LILITH_VERSION_STRING4'
+                } elseif ($null -ne $rcVer) {
+                    if ($short.Groups[1].Value -ne $rcVer) {
+                        Add-Issue "$($p.Name)/plugin/version.h" ("LILITH_VERSION_STRING {0} 与 FILEVERSION {1} 不一致" -f $short.Groups[1].Value, $rcVer)
+                    }
+                    if ($long.Groups[1].Value -ne ($rcVer + '.0')) {
+                        Add-Issue "$($p.Name)/plugin/version.h" ("LILITH_VERSION_STRING4 {0} 与 FILEVERSION {1}.0 不一致" -f $long.Groups[1].Value, $rcVer)
+                    }
+                }
             }
         } else {
-            $rcVer = '{0}.{1}.{2}' -f $rcMatch.Groups[1].Value, $rcMatch.Groups[2].Value, $rcMatch.Groups[3].Value
-            if ($null -ne $readmeVersion -and $rcVer -ne $readmeVersion) {
+            Add-Issue "$($p.Name)/$($p.Rc)" '没有 FILEVERSION（CSP 会拒绝加载）'
+        }
+
+        if ($null -ne $rcVer -and $null -ne $readmeVersion) {
+            if ($p.VersionFromRc) {
+                if ($rcVer -ne $readmeVersion) {
+                    Add-Issue "$($p.Name)" (".rc FILEVERSION {0} 与 README 版本 {1} 不一致" -f $rcVer, $readmeVersion)
+                }
+            } else {
                 Add-Notice ("{0}: .rc 仍是兼容资源 {1}，插件版本为 {2}（阶段 4 统一）" -f $p.Name, $rcVer, $readmeVersion)
             }
         }
@@ -197,8 +229,12 @@ foreach ($p in $plugins) {
         foreach ($b in $bats) { $batText += (Read-Text $b.FullName) }
         $dlls = [regex]::Matches($readme, '([A-Za-z0-9_\-]+)\.dll')
         foreach ($m in $dlls) {
-            $dllName = $m.Groups[1].Value + '.dll'
-            if ($batText -notmatch [regex]::Escape($dllName)) {
+            $base = $m.Groups[1].Value
+            $dllName = $base + '.dll'
+            # 构建脚本可以用全名（Fe: 直接写 X.dll），也可以只写 BP_NAME=X 由共享驱动拼出来。
+            $found = ($batText -match [regex]::Escape($dllName)) -or
+                     ($batText -match ('BP_NAME=' + [regex]::Escape($base) + '("|\s|$)'))
+            if (-not $found) {
                 Add-Issue "$($p.Name)/README.md" ("提到的产物 {0} 在该插件的 build\*.bat 里找不到" -f $dllName)
             }
         }

@@ -1,5 +1,0 @@
-TriglavPlugInSDK headers
-Copyright (c) CELSYS Inc. All Rights Reserved.
-
-Source: CLIP STUDIO PAINT FilterPlugIn SDK (FilterPlugIn20210827.zip)
-Purpose: build the Ben3Cutout filter plugin. Not redistributed as a standalone SDK.

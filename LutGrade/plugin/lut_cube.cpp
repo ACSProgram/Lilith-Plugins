@@ -286,8 +286,8 @@ bool CubeLut::LoadFile(const std::wstring& path, std::string* err) {
         if (err) *err = "LUT 路径为空";
         return false;
     }
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) {
         if (err) *err = "无法打开 LUT 文件";
         return false;
     }
@@ -450,8 +450,8 @@ void LutApplier::ApplyRgba8(uint8_t* rgba, int width, int height, int stride,
                 float r = mixTable_[(size_t)in * 256 + (size_t)lv[0]];
                 float g = mixTable_[(size_t)in * 256 + (size_t)lv[1]];
                 float b = mixTable_[(size_t)in * 256 + (size_t)lv[2]];
-                float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                px[0] = (uint8_t)ClampByte(y);
+                float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                px[0] = (uint8_t)ClampByte(lum);
             } else {
                 px[0] = mixTable_[(size_t)px[0] * 256 + (size_t)lv[0]];
                 px[1] = mixTable_[(size_t)px[1] * 256 + (size_t)lv[1]];

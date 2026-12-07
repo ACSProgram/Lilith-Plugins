@@ -1011,7 +1011,6 @@ static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* serv
     TriglavPlugInFilterInitializeRecord* fir = server->recordSuite.filterInitializeRecord;
     TriglavPlugInStringService* ss = server->serviceSuite.stringService;
     TriglavPlugInPropertyService* ps = server->serviceSuite.propertyService;
-    TriglavPlugInPropertyService2* ps2 = server->serviceSuite.propertyService2;
     if (!fir || !ss || !ps ||
         !fir->setFilterCategoryNameProc || !fir->setFilterNameProc || !fir->setTargetKindsProc ||
         !ss->createWithStringIDProc || !ss->releaseProc || !ps->createProc || !ps->releaseProc) {

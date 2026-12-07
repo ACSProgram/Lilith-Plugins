@@ -1,10 +1,11 @@
 #include <windows.h>
+#include "version.h"
 
 #pragma code_page(65001)
 
 1 VERSIONINFO
-FILEVERSION 0,1,3,0
-PRODUCTVERSION 0,1,3,0
+FILEVERSION LILITH_VERSION_COMMA
+PRODUCTVERSION LILITH_VERSION_COMMA
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -17,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Lilith"
             VALUE "FileDescription", "MixGrade Filter"
-            VALUE "FileVersion", "0.1.3.0"
+            VALUE "FileVersion", LILITH_VERSION_STRING4
             VALUE "InternalName", "MixGrade"
             VALUE "OriginalFilename", "MixGrade.dll"
             VALUE "ProductName", "MixGrade"
-            VALUE "ProductVersion", "0.1.3.0"
+            VALUE "ProductVersion", LILITH_VERSION_STRING4
         END
     END
     BLOCK "VarFileInfo"

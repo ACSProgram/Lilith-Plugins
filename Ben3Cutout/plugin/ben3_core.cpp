@@ -98,7 +98,8 @@ void SetLogPath(const std::wstring& path) {
     }
     if (path.empty()) return;
     EnsureParentDir(path);
-    g_log = _wfopen(path.c_str(), L"ab");
+    g_log = nullptr;
+    if (_wfopen_s(&g_log, path.c_str(), L"ab") != 0) g_log = nullptr;
     if (g_log) {
         SYSTEMTIME st;
         GetLocalTime(&st);
@@ -348,8 +349,8 @@ static bool JBool(const std::map<std::string, JsonValue>& m, const std::string& 
 }
 
 bool LoadConfigFile(const std::wstring& path, Ben3Config& cfg, std::wstring& err) {
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) {
         err = L"配置文件不存在，使用默认配置: " + path;
         return false;
     }
@@ -1015,26 +1016,32 @@ bool UnloadBen3(const Ben3Config& cfg, std::wstring& err, int timeoutMs) {
     return false;
 }
 
+// MessagePack 的头部是裸字节。直接写 (char)0xD9 会在 /W4 下被当成常量截断，
+// 统一走这里，语义就是「取低 8 位」。
+static void PushRawByte(std::string& out, unsigned v) {
+    out.push_back((char)(v & 0xFFu));
+}
+
 static std::string AppendFixStr(const std::string& s) {
     std::string out;
     if (s.size() <= 31) {
-        out.push_back((char)(0xA0 | (uint8_t)s.size()));
+        PushRawByte(out, 0xA0u | (unsigned)s.size());
         out += s;
     } else {
-        out.push_back((char)0xD9);
-        out.push_back((char)s.size());
+        PushRawByte(out, 0xD9u);
+        PushRawByte(out, (unsigned)s.size());
         out += s;
     }
     return out;
 }
 
 static void AppendBin32(std::string& out, const std::vector<uint8_t>& bin) {
-    out.push_back((char)0xC6);
+    PushRawByte(out, 0xC6u);
     uint32_t n = (uint32_t)bin.size();
-    out.push_back((char)((n >> 24) & 0xFF));
-    out.push_back((char)((n >> 16) & 0xFF));
-    out.push_back((char)((n >> 8) & 0xFF));
-    out.push_back((char)(n & 0xFF));
+    PushRawByte(out, (n >> 24) & 0xFF);
+    PushRawByte(out, (n >> 16) & 0xFF);
+    PushRawByte(out, (n >> 8) & 0xFF);
+    PushRawByte(out, n & 0xFF);
     out.append((const char*)bin.data(), bin.size());
 }
 
@@ -1050,7 +1057,7 @@ Ben3Status Ben3Infer(const Ben3Config& cfg, const std::vector<uint8_t>& imageByt
 
     std::string body;
     body.reserve(imageBytes.size() + 64);
-    body.push_back((char)0x82); // fixmap 2
+    PushRawByte(body, 0x82u); // fixmap 2
     body += AppendFixStr("name");
     body += AppendFixStr("BEN3");
     body += AppendFixStr("image");

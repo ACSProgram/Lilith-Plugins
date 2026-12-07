@@ -4,7 +4,7 @@ Clip Studio Paint 的滤镜插件。面板项对齐 Lightroom Classic 的「基�
 
 ## 当前状态
 
-**0.5.2**，可用。面板与预览正常，14 个滑块 + 复位按钮全部生效；分块处理大图，不设像素数上限。已知问题见「已知限制」。
+**0.5.3**，可用。面板与预览正常，14 个滑块 + 复位按钮全部生效；分块处理大图，不设像素数上限。已知问题见「已知限制」。
 
 ## 功能 / 参数
 
@@ -31,7 +31,7 @@ Clip Studio Paint 的滤镜插件。面板项对齐 Lightroom Classic 的「基�
 build\compile.bat
 ```
 
-产物 `build\plugin\LightGrade.dll`。脚本里的 `vcvars64.bat` 路径按本机 VS 安装位置写死，换机器需要改。
+产物 `build\plugin\LightGrade.dll`。`cl` 命令行在 `..\tools\build_plugin.bat`，VS 路径由 `..\tools\vcenv.bat` 自动探测（`vswhere` → `VSINSTALLDIR` → 固定路径），换机器一般不用改。
 
 ## 安装
 
@@ -46,6 +46,7 @@ build\compile.bat
 
 ## 实现要点
 
+- 插件壳（`DllMain`、`TriglavPluginCall` 分发、模块状态、日志、属性面板构建与回调门控）来自 `shared/io` / `shared/entry` / `shared/props`；本节只写这个插件独有的部分。
 - 管线：8bit sRGB → 32bit float 线性（256 项 LUT）→ 白平衡通道增益 → `log2(Y/0.18)` 建 1/2、1/4、1/8 金字塔 + box blur 得低频 base → 2048 点色调 LUT（全局作用于每个像素，高光/阴影只作用于 base）→ `ratio = 2^(v'-v)` 回写 RGB 保持色度 → 清晰度/纹理按频率带软压缩 → 去朦胧（1/8 层暗通道 + 3×3 min filter，99.5 分位取空气光）→ 鲜艳度/饱和度 → sRGB 编码 LUT + 4×4 Bayer 抖动。
 - **两条处理路径**：不依赖全图统计的参数（亮度、对比度、曝光、白平衡、色阶、色彩）按宿主块直接读、算、写，第一块完成即可刷新预览；纹理、清晰度、高光、阴影、去朦胧非零时才走全图路径（先建低频金字塔/空气光，再分块写回）。
 - 分块读写用 `getBlockImageProc`，每块算完立刻 `updateDestinationOffscreenRect`。
@@ -57,9 +58,8 @@ build\compile.bat
 - 输入是已显影的 8bit sRGB，没有 RAW 的高光余量：高光 -100 是把高光压回去，不是把削顶通道救回来。
 - 高光/阴影的分离半径固定（短边 2%），大图和小图的手感略有差异。
 - 没有直方图、色调曲线、HSL、局部蒙版（按需求省略）。
-- 全图路径会分配一整幅 `W*H*4` 的缓冲，极大图受进程可用内存限制。
+- 全图路径会分配一整幅 `W*H*4` 的缓冲，超过 1.5 GB 时直接报「图层过大」而不处理。
 - 预览每次全量重算，耗时随图像尺寸和局部效果参数变化。
-- 灰度图层 + 饱和度/鲜艳度 + 任一局部效果同时非零时，全图路径写回取的是蓝通道结果而不是亮度结果，与分块路径不一致（已定位，待修）。
 
 ## 自测
 
@@ -85,7 +85,7 @@ build\grade_photo.exe build\photo\src.bmp
 %LOCALAPPDATA%\Lilith-LightGrade.log
 ```
 
-`run` 开头的行带版本号、图层尺寸、分块数、耗时和完整参数；其余行只有时间戳和消息。CSP 里出错时先看这个。
+以 `v<版本号>` 开头的两行（`stream run` / `full-frame run`）带图层尺寸、分块数、耗时和完整参数；其余行只有时间戳和消息。每行都带本地日期与毫秒，单文件超过 8 MB 时滚到 `Lilith-LightGrade.log.1`。CSP 里出错时先看这个。
 
 ## 文档索引
 

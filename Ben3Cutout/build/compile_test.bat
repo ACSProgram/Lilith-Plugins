@@ -1,29 +1,13 @@
 @echo off
+rem Ben3Cutout self-test. Needs the BEN3 service on 127.0.0.1:18766 to actually run.
 setlocal
-set ROOT=%~dp0..
-pushd "%ROOT%"
+pushd "%~dp0.."
 
-rem Some shells lack System32 in PATH; vcvars then cannot detect the Windows SDK.
-set "PATH=%SystemRoot%\System32;%PATH%"
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-if errorlevel 1 goto fail
+set "BE_NAME=ben3_selftest"
+set "BE_SOURCES=test\ben3_selftest.cpp plugin\ben3_core.cpp"
+set "BE_LIBS=winhttp.lib user32.lib"
 
-if not exist "build" mkdir "build"
-
-cl /nologo /utf-8 /std:c++17 /O2 /EHsc /DNDEBUG /D_WINDOWS /DUNICODE /D_UNICODE ^
-  /Fo:"build\\" ^
-  /Fe:"build\ben3_selftest.exe" ^
-  "test\ben3_selftest.cpp" ^
-  "plugin\ben3_core.cpp" ^
-  /link winhttp.lib user32.lib
-if errorlevel 1 goto fail
-
-echo.
-echo built: build\ben3_selftest.exe
+call "..\tools\build_exe.bat"
+set "RC=%errorlevel%"
 popd
-exit /b 0
-
-:fail
-echo BUILD FAILED
-popd
-exit /b 1
+exit /b %RC%

@@ -21,6 +21,8 @@ Plugins/
   AGENTS.md          agent 工作规则（边界、流程、git、文档约定）
   README.md          本文件：项目概览
   docs/              跨插件通用经验：CSP 插件开发、逆向方法、过程归档
+  shared/            源码级共享层，编进各滤镜 DLL（见下）
+  tools/             共享构建脚本与文档一致性检查
   Ben3Cutout/        抠图滤镜
   ColorBridge/       颜色桥 + 事件通道（另有 docs/ 逆向结论）
   LightGrade/        调色滤镜
@@ -29,6 +31,25 @@ Plugins/
 ```
 
 每个插件目录自带 `README.md`（该项目的定位、用法、构建、已知限制）、`CHANGELOG.md`、源码和自测；深层结论放各自的 `docs/`。
+
+## 共享层
+
+`shared/` 只有源码，不产出 helper DLL（CSP 会加载 `PlugIn\PAINT` 下每个 DLL，多一个文件就会被当插件扫描）：
+
+| 目录 | 内容 |
+| --- | --- |
+| `shared/sdk/` | 官方 TriglavPlugInSDK 头文件，全仓唯一一份 |
+| `shared/io/` | 模块实例、DLL 目录、日志（日期时间戳 + 8 MB 轮转）、UTF-8 转换 |
+| `shared/entry/` | `DllMain`、`TriglavPluginCall` 分发、模块初始化/终止、`FilterTerminate` 日志 |
+| `shared/props/` | 声明式属性面板构建 + 回调门控（Start 阶段抑制、同轮 Modify 合并） |
+
+三个滤镜（LightGrade / LutGrade / MixGrade）全部走共享层，插件自己只保留滤镜逻辑与面板项表。Ben3Cutout 只用 `shared/sdk`，其余仍是自己的实现；ColorBridge 不接共享层。
+
+`tools/`：
+
+- `vcenv.bat`：探测 Visual Studio（vswhere → `VSINSTALLDIR` → 固定路径）并初始化 x64 环境。
+- `build_plugin.bat` / `build_exe.bat`：插件 DLL 与控制台程序的共享构建驱动，各插件脚本只声明参数。
+- `check_docs.ps1`：文档一致性检查（版本三方一致、README 章节白名单、CHANGELOG 格式等），改动文档或版本号后必跑。
 
 ## 宿主与通用约定
 

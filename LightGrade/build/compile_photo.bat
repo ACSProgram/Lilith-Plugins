@@ -1,30 +1,13 @@
 @echo off
+rem LightGrade photo harness (runs the core on a bitmap outside CSP).
 setlocal
-set ROOT=%~dp0..
-pushd "%ROOT%"
+pushd "%~dp0.."
 
-rem Some shells lack System32 in PATH; vcvars then cannot detect the Windows SDK.
-set "PATH=%SystemRoot%\System32;%PATH%"
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-if errorlevel 1 goto fail
+set "BE_NAME=grade_photo"
+set "BE_SOURCES=test\grade_photo.cpp plugin\grade_core.cpp"
+set "BE_INCLUDES=/I plugin"
 
-if not exist "build" mkdir "build"
-
-cl /nologo /utf-8 /std:c++17 /O2 /EHsc /DNDEBUG ^
-  /I "plugin" ^
-  /Fo:"build\\" ^
-  /Fe:"build\grade_photo.exe" ^
-  "test\grade_photo.cpp" ^
-  "plugin\grade_core.cpp" ^
-  /link /INCREMENTAL:NO
-if errorlevel 1 goto fail
-
-echo.
-echo built: build\grade_photo.exe
+call "..\tools\build_exe.bat"
+set "RC=%errorlevel%"
 popd
-exit /b 0
-
-:fail
-echo BUILD FAILED
-popd
-exit /b 1
+exit /b %RC%

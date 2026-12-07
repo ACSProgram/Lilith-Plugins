@@ -2,9 +2,8 @@
 setlocal
 set ROOT=%~dp0..\..
 pushd "%ROOT%"
-rem Some shells lack System32 in PATH; vcvars then cannot detect the Windows SDK.
-set "PATH=%SystemRoot%\System32;%PATH%"
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+rem VS discovery and the System32 PATH fix live in the repo-level tools\vcenv.bat.
+call "%~dp0..\..\..\tools\vcenv.bat"
 if errorlevel 1 exit /b 1
 if not exist "bridge\build\test" mkdir "bridge\build\test"
 cl /nologo /utf-8 /O2 /EHsc ^

@@ -11,7 +11,8 @@
 - **禁止 UI 测试**：不点击、不键入、不抢焦点、不 `PostMessage` 模拟输入，不做 UI 自动化。面板、对话框、预览手感一律由用户实测；agent 只负责编译通过和离线自测通过。
 - 构建产物（dll / obj / exe / 日志 / 快照 / 模型包）不入库；各插件目录的 `.gitignore` 已覆盖，不要绕过。
 - 临时、实验性产物写在对应插件目录内，或 `F:\Programs\.Tests\ClipStudioPaint`，不要散落到项目外。
-- 共享层只能是**源码级**（`shared/*.cpp` 编进各插件），不产出 helper DLL：CSP 启动会加载 `PlugIn\PAINT` 下每个 DLL，多一个文件既会被当插件扫描，也让部署从 1 个 DLL 变成 2 个。
+- 共享层只能是**源码级**（`shared/*/*.cpp` 编进各插件），不产出 helper DLL：CSP 启动会加载 `PlugIn\PAINT` 下每个 DLL，多一个文件既会被当插件扫描，也让部署从 1 个 DLL 变成 2 个。
+- `shared/` 归三个滤镜共用（`sdk` / `io` / `entry` / `props`）。往里加东西的前提是**至少两个插件真的在用**；只服务一个插件的逻辑留在插件里。Ben3Cutout 目前只用 `shared/sdk`，ColorBridge 完全不接。
 
 ## 2. 变更流程
 
@@ -51,7 +52,7 @@
 - **同一条信息只写一处**，其它位置只放链接或一句引用。构建命令尤其如此。
 - 插件 `README.md` 必须按固定章节顺序写：当前状态 / 功能·参数 / 构建 / 安装 / 用法 / 实现要点 / 已知限制 / 自测 / 日志 / 文档索引。不允许自创章节名，没有的章节省略。
 - `CHANGELOG.md` 条目格式固定为 `## x.y.z — YYYY-MM-DD`，一条一个用户可见变化，不用多行编号列表，不留没有版本标题的裸 bullet。
-- **版本号只有一个来源**：`.rc` 的 `FILEVERSION`。插件 `README.md`「当前状态」写同一个数字；根 `README.md` 不写版本号；日志里的版本号由共享层常量生成，禁止手写。
+- **版本号只有一个来源**：插件 `plugin/version.h` 的 `LILITH_VERSION_COMMA`。`.rc` 通过 `#include "version.h"` 引用它，源码用 `LILITH_VERSION_STRING`，插件 `README.md`「当前状态」写同一个数字，根 `README.md` 不写版本号。`tools/check_docs.ps1` 会校验这四处一致，禁止在任何地方另写一份版本字面量。
 - 版本资源的口径是「**DLL 必须带 VERSIONINFO 资源，位号不敏感**」：三个滤镜用 `Lilith 0.x` 可加载，Ben3/ColorBridge 用 `CELSYS 5.1.2.0` 也可加载。不要写成「必须 5.1.2.0 / CELSYS」。
 - 顶层文档（README / docs / AGENTS）只保留当前状态、架构、未完成计划和必要经验；不写「某任务已完成」「某日修了什么」。过程记录进 `docs/archive/` 或交给 git 历史。
 - 零散经验先归到正确的层：跨插件通用 → 顶层 `docs/`；某插件独有 → 该插件 `docs/` 或 README；一条只留一处。
@@ -60,7 +61,7 @@
 
 | 插件 | 构建 | 必跑验证 | 特有禁区 |
 | --- | --- | --- | --- |
-| `Ben3Cutout` | `build\compile.bat`（外部服务版）、`build\compile_bundled.bat`（打包版）、`build\compile_test.bat` | `build\ben3_selftest.exe`；打包版另跑 `build\bundled_selftest.exe` | 运行库改名规则、Job 对象生命周期、`dist/` 不入库 |
+| `Ben3Cutout` | `build\compile.bat`（外部服务版）、`build\compile_bundled.bat`（打包版）、`build\compile_test.bat`、`build\compile_bundled_test.bat` | `build\ben3_selftest.exe`；打包版另跑 `build\bundled_selftest.exe` | 运行库改名规则、Job 对象生命周期、`dist/` 不入库 |
 | `LightGrade` | `build\compile.bat`、`build\compile_test.bat`、`build\compile_photo.bat` | `build\grade_selftest.exe` 全绿 | 全图统计路径、复位语义、灰度只写单通道 |
 | `LutGrade` | `build\compile.bat`、`build\compile_test.bat` | `build\test\lut_selftest.exe` 全绿 | 文件选择回调、LUT 缓存键（路径+修改时间+大小） |
 | `MixGrade` | `build\compile.bat`、`build\compile_test.bat` | `build\mixgrade_selftest.exe` 全绿（含整体 vs 分块逐字节一致） | 枚举状态机、色相表、`GamutMapLinear` 阈值 |
@@ -68,13 +69,20 @@
 
 面板控件只用已验证组合：`Decimal + Default`（滑杆）、`Decimal + PushButton`（按钮）、`Enumeration`（下拉）。`PushButton` 必须给 min/max。`Boolean` 与 `String` 宿主行为未验证，不要在没有实测前加回生产代码。
 
-## 6. 环境
+三个滤镜的面板一律走 `shared/props`：新增控件只需往 `kPanelItems` 表里加一行，不要回到手写 `addItemProc` 的老路。回调里禁止读属性值、禁止回写属性值，只置标记并发 `Modify`（`lilith::RequestModify` / `ForceModify`）。
+
+## 6. 环境与构建
 
 - `git` 不在 PATH，直接调用 `C:\Program Files\Git\cmd\git.exe`。
 - Windows + PowerShell 7，构建脚本是 `.bat`。
-- agent shell 的 `PATH` 可能不含 `System32`，`vcvars64.bat` 内部的 `reg`/`where` 会静默失败，导致它探测不到 Windows SDK（`crtdbg.h`、`winapifamily.h`、`kernel32.lib`、`rc.exe` 全部缺失）。各构建脚本已在 `call vcvars64.bat` 前补 `set "PATH=%SystemRoot%\System32;%PATH%"`，不要删掉；新加构建脚本也照这个写法。
+- **构建脚本一律走 `tools/`**：插件的 `compile*.bat` 只设 `BP_*` / `BE_*` 变量再 `call` 共享驱动，不重复写 `cl` 命令行。新增构建目标照这个写。ColorBridge 是例外：它的 `compile*.bat` 保留自己的 `cl` 行，只共用 `vcenv.bat`。
+- `tools/vcenv.bat` 负责探测 Visual Studio：`vswhere -latest -requires ...VC.Tools.x86.x64` → 环境变量 `VSINSTALLDIR` → 固定路径。换机器或换 VS 版本只需保证这三者之一可用。
+- agent shell 的 `PATH` 可能不含 `System32`，`vcvars64.bat` 内部的 `reg`/`where` 会静默失败，导致它探测不到 Windows SDK（`crtdbg.h`、`winapifamily.h`、`kernel32.lib`、`rc.exe` 全部缺失）。`vcenv.bat` 已在调用前补 `set "PATH=%SystemRoot%\System32;%SystemRoot%;%PATH%"`，不要删掉。
 - `cl` 必须加 `/utf-8`，否则中文注释会让 MSVC 解析报错。
-- VS 路径目前写死在 `C:\Program Files\Microsoft Visual Studio\18\Community\...`；换机器或换 VS 版本要改所有构建脚本。
+- 插件源码保持 `/W4` 零警告；测试程序由 `build_exe.bat` 额外开 `_CRT_SECURE_NO_WARNINGS`，插件构建不开这个宏（插件里遇到 CRT 警告就改代码，不要靠宏掩盖）。
+- `.bat` 文件只用 ASCII 注释：cmd 按本地代码页解析，UTF-8 中文注释会打乱命令。
+- `rc.exe` 也不认 UTF-8 中文注释，会吞掉换行。`.rc` 与它 include 的 `version.h` 都保持 ASCII 注释，中文界面串靠 `#pragma code_page(65001)`。
+- `rc` 不会自动搜索 `.rc` 所在目录，`build_plugin.bat` 已补 `/i`，`#include "version.h"` 才找得到。
 
 ## 7. 特殊形态
 

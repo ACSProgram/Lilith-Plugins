@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-**0.1.6**，可用。分块处理大图，不设像素数上限；按钮选文件 + 强度滑杆，预览正常。
+**0.1.7**，可用。分块处理大图，不设像素数上限；按钮选文件 + 强度滑杆，预览正常。
 
 ## 功能 / 参数
 
@@ -21,7 +21,7 @@ LUT 路径记在 `%LOCALAPPDATA%\Lilith-LutGrade.lastpath`（UTF-8 纯文本，�
 build\compile.bat
 ```
 
-产物 `build\plugin\LutGrade.dll`。
+产物 `build\plugin\LutGrade.dll`。`cl` 命令行在 `..\tools\build_plugin.bat`，VS 路径由 `..\tools\vcenv.bat` 自动探测，换机器一般不用改。
 
 ## 安装
 
@@ -47,6 +47,7 @@ build\compile.bat
 
 ## 实现要点
 
+- 插件壳（`DllMain`、`TriglavPluginCall` 分发、模块状态、日志、属性面板构建与回调门控）来自 `shared/io` / `shared/entry` / `shared/props`；本节只写这个插件独有的部分。
 - 解析 `.cube` 的 `LUT_1D_SIZE` / `LUT_3D_SIZE`、`DOMAIN_MIN` / `DOMAIN_MAX`、`LUT_3D_INPUT_RANGE`，忽略 `TITLE` 与注释。
 - 3D LUT 用四面体插值；载入时预生成 256³ 查找表（约 50 MB），之后逐像素只做查表和混合。强度混合表在强度改变时重建，否则跨图块复用。
 - 建表失败时自动退回逐像素插值，结果一致但慢一些。
@@ -87,7 +88,7 @@ build\test\lut_selftest.exe test\identity_17.cube
 %LOCALAPPDATA%\Lilith-LutGrade.log
 ```
 
-记录初始化、LUT 载入、失败原因和处理完成状态。CSP 里出错时先看这个。
+记录初始化、LUT 载入、失败原因和处理完成状态；每行带本地日期与毫秒，单文件超过 8 MB 时滚到 `Lilith-LutGrade.log.1`。CSP 里出错时先看这个。
 
 ## 文档索引
 
