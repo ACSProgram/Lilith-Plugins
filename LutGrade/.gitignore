@@ -1,15 +1,8 @@
 # 构建产物
-build/plugin/*.obj
-build/plugin/*.res
-build/plugin/*.lib
-build/plugin/*.exp
-build/plugin/*.dll
-build/plugin/*.map
-build/plugin/*.lastpath
-build/test/*.obj
-build/test/*.exe
-build/**/*.pdb
-build/**/*.ilk
+/build/*
+!/build/*.bat
+# deploy_watch.ps1 是个人用的一键部署助手：里面写死了本机绝对路径，
+# 且会自动往 D:\Painting\CELSYS 复制 DLL。按 AGENTS 的边界，这类脚本不进仓库。
 
 # 日志
 *.log

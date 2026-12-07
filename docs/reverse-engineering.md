@@ -1,6 +1,8 @@
 # CSP 逆向经验
 
-只收录本仓库四个插件在 5.1.1.0 上亲自验证过的做法；未在本项目验证的通用说法不写。目标宿主锁定 CLIP STUDIO PAINT EX 5.1.1.0 x64；具体 RVA、字段偏移和排除清单按版本放在各插件自己的 `docs/`（例如 `ColorBridge/docs/reverse-engineering.md`）。
+只收录本仓库在 5.1.1.0 上亲自验证过的做法；未在本项目验证的通用说法不写。目标宿主锁定 CLIP STUDIO PAINT EX 5.1.1.0 x64。
+
+**目前只有 `ColorBridge` 做逆向**，另外四个滤镜插件走官方 SDK，不需要 RVA。具体 RVA、字段偏移和排除清单按版本放在插件自己的 `docs/`（`ColorBridge/docs/reverse-engineering.md`）；本文件只写方法论，不写任何具体地址。
 
 ## 1. 原则
 

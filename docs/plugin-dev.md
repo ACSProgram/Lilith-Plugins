@@ -1,18 +1,21 @@
 # CSP FilterPlugIn 开发经验
 
-面向 CLIP STUDIO PAINT EX 5.1.1.0 x64（host version 6）。只写本仓库四个插件验证过的事实，具体插件的构建命令和参数见各插件 `README.md`。
+面向 CLIP STUDIO PAINT EX 5.1.1.0 x64（host version 6）。只写本仓库插件验证过的事实；具体插件的构建命令、参数和独有结论见各插件 `README.md` 与 `docs/`。
 
 ## 1. 插件加载机制
 
 - `PlugIn\PAINT` 下的 DLL 在 CSP 启动时全部加载，不需要点滤镜菜单。把 DLL 放进该目录，机制上等于启动即进入进程。
-- 正版滤镜插件只导出一个 `TriglavPluginCall`，并带 CELSYS 数字签名与版本资源（5.1.2.0）。文件插件 `.cfpi` 导出 `FPWFilePlugInEntryPoint`。
-- 没有版本资源会被拒绝；校验只看版本资源，不依赖文件签名。
-- 真实 ABI（反汇编官方 `Zigzag.dll` 入口得出）：
+- 滤镜插件只导出一个 `TriglavPluginCall`。文件插件 `.cfpi` 导出 `FPWFilePlugInEntryPoint`。
+- **DLL 必须带 `VERSIONINFO` 资源，否则会被拒绝；具体位号不敏感。** 本仓库三个滤镜用 `Lilith 0.x.y.0`、Ben3Cutout 与 ColorBridge 用 `CELSYS 5.1.2.0`，都能被加载。官方滤镜额外带 CELSYS 数字签名，但那是官方特征，不是加载前提。
+- 真实 ABI 分三层看，别混为一谈：
 
   ```text
-  int TriglavPluginCall(int* status, void** instance, uint32_t command, void* host)
+  SDK 头声明：  void TriglavPluginCall(status, instance, command, host, userData)   // 5 参数
+  官方反汇编：  int  TriglavPluginCall(int* status, void** instance, uint32_t command, void* host)  // 4 参数
+  ColorBridge： int  TriglavPluginCall(...)  // 4 参数导出
   ```
 
+  - 调用点实际只传 4 个参数，SDK 多声明的那一个未被使用；导出返回类型不影响调用约定。
   - `0x101` 创建实例：成功时写 `*instance`（0x40 字节不透明实例）并把 `*status` 置 0；失败置 -1。
   - `0x102` 销毁实例。
   - 返回值本身不被使用，结果看 `*status`。
@@ -24,9 +27,9 @@
 
 按官方滤镜（Dust / GaussBlur）反汇编核对出的顺序：
 
-1. 检查 `hostVersion >= 2` 才继续；
-2. 设置分类/名称 → 预览开关 → 目标图层类型；
-3. 创建属性 → `setPropertyProc` → **`setPropertyCallBackProc`** → 释放属性；
+1. 检查 `hostVersion >= 1` 才继续（模块初始化本身）。属性面板另有一条 `hostVersion >= 2` 的门槛，见第 3 节——两者不是同一个检查。
+2. 设置分类/名称 → 预览开关 → 目标图层类型。
+3. 创建属性 → `setPropertyProc` → **`setPropertyCallBackProc`** → 释放属性。
 4. CSP 5.1.1.0 上不调用 `PropertyService2::setItemStoreValueProc`；每轮处理从运行属性对象读取当前值。
 
 - 属性回调必须设置，否则 CSP 打开滤镜或刷新属性时调用空指针，表现为 BEX64 / c0000005。
@@ -34,37 +37,68 @@
 
 ## 3. 属性面板
 
-- 面板完全由 CSP 按 property 自动生成：控件顺序、滑块长度、对话框尺寸插件都改不了，SDK 没有对应接口。
-- 已验证可用的控件组合：`Decimal + Default`（滑杆）、`Decimal + PushButton`（按钮）、`Boolean + Default`（勾选）。
+- 面板完全由 CSP 按 property 自动生成：控件顺序、滑块长度、对话框尺寸插件都改不了，SDK 没有对应接口。所谓「UI 二次包装」只能是 item 表的构造与回调分发，不是自定义控件库。
+- 已验证可用的控件组合：
+  - `Decimal + Default`：滑杆。
+  - `Decimal + PushButton`：按钮。
+  - `Enumeration + Default`：下拉（MixGrade 的 6 色相带在用）。
+- **未验证**：`Boolean + Default`（勾选）在 SDK 头里有定义，但本仓库生产代码零使用；`String` 控件宿主行为也未验证。两者都不要在没有实测前加回生产代码。
 - `PushButton` 必须给 min/max，否则构建面板阶段宿主直接崩。
-- `String` 控件官方滤镜没用过，宿主行为未验证，不要默认启用。
+- 挂载 `setPropertyProc` / `setPropertyCallBackProc` 需要 `hostVersion >= 2`；不满足时插件应放弃注册而不是挂一个空回调。
 - 一般不要在属性回调里回写属性值。返回 `Modify` 会请求宿主重新处理属性或滤镜。若运行中收到连续值通知，应合并同一轮请求，避免每个通知都触发重启。按钮动作需要独立保留其重启请求，不能被滑杆通知的合并逻辑吞掉。
-- LightGrade 的复位按钮是已实测例外。按钮回调使用传入的 property 和 `setDecimalValueProc` 将各滑块归零，设置期间用 state 标记屏蔽同步重入的值变更通知，再返回 `Modify` 更新预览。不要把这个做法扩展到 `FilterRun`，也不要改用 `setItemStoreValueProc`。
+- **`Start` 阶段收到的值变更通知不算用户编辑**：宿主在 `Start` 时会校验当前 property 对象并触发一次回调，把它当编辑会请求一次多余的重启。回调里要用「已有实际参数 + 当前不处于 `Start`」双条件挡掉。
+- 复位类按钮可以回写属性值，但只限按钮回调内、且必须用 state 标记屏蔽同步重入的值变更通知（LightGrade 与 MixGrade 都这么做）。不要把这个做法扩展到 `FilterRun`，也不要改用 `setItemStoreValueProc`。
 - 通知回调可能在宿主属性通知栈内重入，不要在回调里再调用属性服务读取值；在滤镜运行阶段读取。
 - 当前属性值在 `ProcessStateStart` 后读取。Ben3Cutout 在 Start 前读到的是默认值，即使 getter 返回成功；跨插件不要把初始化时或 Start 前的值当成用户当前值。
 
-## 4. 预览
+## 4. 预览与处理协议
 
 - 预览由宿主驱动。`processProc` 返回 `Exit` 时结束本轮，返回 `Restart` 时重跑滤镜处理。
 - 官方 GaussBlur 的反汇编显示，`Start` 只在首轮调用；收到 `Restart` 后重跑处理循环，不重新调用 `Start`。稳定完成时才调用 `End`，并继续检查 `End` 返回的 `Continue` / `Restart` / `Exit`。
 - 参数回调可能在 `processProc(End)` 内重入。属性变更返回 `Modify` 可触发宿主重启；只在同一处理 pass 内合并重复滑杆通知，每次 `Restart` 开始新 pass 时重置合并状态。按钮通知需单独处理，避免被合并后延迟到宿主退出对话框才执行。
-- 在 `Continue` 阶段收到 `Exit` / `Restart` 时直接结束或重跑本轮，不要再补发 `End`，否则宿主可能把预览阶段当成确认完成。
-- LightGrade 不依赖全图统计的参数可直接按宿主块处理；分块核心复用工作线程和参数派生表，避免每块启动线程或重建曲线。常见 RGB 四通道无选区图层可在目标块内直写，非标准通道或选区走缓冲兼容路径。
-- LightGrade 的纹理、清晰度、高光/阴影依赖低频亮度金字塔，去朦胧依赖全图空气光估计；启用这些效果时必须先完成对应预处理，之后再分块更新目标图层。
+- 在 `Continue` 阶段收到 `Exit` / `Restart` 时直接结束或重跑本轮，**不要再补发 `End`**，否则宿主可能把预览阶段当成确认完成，对话框被关闭。
+- 重跑循环要有上限（例如 64 次）：宿主若持续返回 `Restart`，裸 `for(;;)` 会一直转。超限记日志并按成功返回。
+- 每块处理完立刻 `updateDestinationOffscreenRect`，预览才能按块刷新，而不是等整图算完。
 - 分块输出应与整图参考路径对比，并在非整齐块尺寸下验证坐标相关抖动相位连续；测性能时使用高精度单调时钟，避免毫秒计时器分辨率掩盖差异。
 
 ## 5. 像素读写
 
-- 用分块接口 `getBlockImageProc` 读、写同一函数直接改图层像素（Ben3Cutout / LightGrade 都走这条路径）。
+- 用分块接口 `getBlockImageProc` 读、写同一函数直接改图层像素，四个滤镜都走这条路径。
 - 对不依赖全图数据的效果逐块读入、处理并写回，临时像素缓冲按图块分配；避免把整图暂存后才开始输出。若算法确实需要全图统计，保留必要的预处理并在该阶段报告进度，再分块写出。
 - 多块处理不要在每块内创建/销毁线程，也不要重复构建不随图块变化的曲线或转换表；使用单次运行内复用的工作线程与派生参数缓存，并通过基准对比调节并行粒度。
 - 整幅 `getBitmapProc` / `setBitmapProc` 在 CSP 6 上单次 2.5 s 以上，而且写回不一定生效，不要再用。
-- 每次分块访问校验 rect / rowBytes / channel index，越界只跳过该分块。
+- 每次分块访问校验 rect / rowBytes / pixelBytes / channel index，越界只跳过该分块。校验选区块时取 `Intersect(selRect, blk)` 算实际交集宽高，不要用「某端点减块原点」这种可能为负的表达式。
+- **灰度层只写单通道**：`gray` 时 `dcr == dcg == dcb`，写三次等于用最后一个通道覆盖同一个字节。全图路径与分块路径必须都只写 `dcr`，否则两条路径结果不一致。
 - 有选区时只写选区内；图层类型不支持（CMYK、二值、矢量、文字、3D、调整层）直接失败，不改像素。
 - 插件不能新建图层、蒙版或选区；结果是覆盖当前层，靠 CSP 撤销。
 - alpha 一般保持不动；写入前检查 NaN / Inf，异常值按 0 处理并记日志。
+- 进度总数统一 `max(1, n)`：块数为 0 时传 0 会让宿主进度条异常。
 
-## 6. 崩溃坑速查
+## 6. 色彩
+
+- 输入是 8bit sRGB（CSP 内部 16bit：写入按 `b * 0x0101` 复制，读回量化，误差 ±1/255）。
+- 没有 RAW 高光余量：高光 -100 是把高光压回去，不是恢复削顶通道。
+- 8bit 管线注意色带，可用抖动（LightGrade 与 MixGrade 都用 4×4 Bayer，且用绝对坐标保证分块无接缝）。
+- LUT 直接作用在 8bit sRGB 像素值上，不做色彩空间转换；为 log 素材做的 LUT 直接用会偏。
+
+## 7. 失败处理与日志
+
+失败分三类，不要混：
+
+| 类别 | 何时用 | 行为 |
+| --- | --- | --- |
+| `Fail` | 真正的错误（接口缺失、图层类型不支持、内存不足） | 记日志、保存 `lastError`、返回 `Failed` |
+| `SoftSkip` | 「尚未就绪」（未选 LUT、LUT 文件无效） | 记日志、**返回成功**，保持面板打开 |
+| 静默跳过 | 单个分块布局非法 | 跳过该块、继续下一块 |
+
+- 为什么不统一成 `Failed`：宿主收到 `Failed` 会直接关掉滤镜对话框。还没选文件就关窗，用户体验上等于插件坏了。
+- 不弹 MessageBox：SDK 没有提供插件调用宿主对话框的接口，官方滤镜也只返回失败。
+- 入口 `TriglavPluginCall` 外层兜 `try/catch(...)`；内部函数调用包 SEH，异常只让本次请求失败。
+- 日志写 `%LOCALAPPDATA%`，不在安装目录写任何东西。时间戳用本地日期 + 时间 + 毫秒（只用 `GetTickCount64 % 1h` 无法跨天对齐）。
+- 日志要轮转：超过 8 MB 改名为 `.1.log`。预览拖动会高频写日志，不轮转会无限增长。
+- `FilterTerminate` 至少要记一条日志，便于定位「关掉面板之后崩」。
+
+## 8. 崩溃坑速查
 
 | 现象 | 原因与处理 |
 | --- | --- |
@@ -72,37 +106,17 @@
 | 打开属性面板就崩（BEX64，日志只有 init） | 检查是否调用 `setItemStoreValueProc`；5.1.1.0 上已验证该调用会导致属性面板崩溃 |
 | 滑块值每次都像默认值 | 在 `ProcessStateStart` 后读取运行属性；Start 前 getter 即使成功也可能返回默认值 |
 | 构建面板阶段宿主崩溃 | `PushButton` 没给 min/max |
+| 拖滑杆时预览反复重跑、越来越卡 | 回调在 `Start` 阶段也返回了 `Modify`，或没合并同一 pass 的重复通知 |
 | 参数通知或预览切换后滤镜提前完成 | 检查 `processProc` 的返回值；`Restart` 后重跑处理且不重复 `Start`，`Exit` 时结束当前处理，不要把它当作稳定完成 |
+| 取消预览后对话框消失 | `Continue` 阶段收到 `Exit`/`Restart` 后仍补发了 `End` |
 | 启动弹「需要最新版 PAINT」 | `0x101` 返回 -1，或没写 `*status` / `*instance` |
-| 插件不加载、提示「只有最新版才能使用」 | 缺版本资源（5.1.2.0 / CELSYS），或没有导出 |
-| 栈溢出 0xC00000FD | 子类化了 CSP 主窗口 WndProc，见 `docs/reverse-engineering.md` |
+| 插件不加载、提示「只有最新版才能使用」 | 缺 `VERSIONINFO` 资源，或没有导出 `TriglavPluginCall` |
+| 栈溢出 0xC00000FD | 子类化了 CSP 主窗口 WndProc，见 `docs/reverse-engineering.md` 第 4 节 |
 
-## 7. 色彩
-
-- 输入是 8bit sRGB（CSP 内部 16bit：写入按 `b * 0x0101` 复制，读回量化，误差 ±1/255）。
-- 没有 RAW 高光余量：高光 -100 是把高光压回去，不是恢复削顶通道。
-- 8bit 管线注意色带，可用抖动（LightGrade 用 4×4 Bayer）。
-- LUT 直接作用在 8bit sRGB 像素值上，不做色彩空间转换；为 log 素材做的 LUT 直接用会偏。
-
-## 8. 失败处理与日志
-
-- 所有失败只记日志并返回 `Failed`，不弹 MessageBox：SDK 没有提供插件调用宿主对话框的接口，官方滤镜也只返回失败。
-- 入口 `TriglavPluginCall` 外层兜 `try/catch(...)`；内部函数调用包 SEH，异常只让本次请求失败。
-- 日志写 `%LOCALAPPDATA%`，不在安装目录写任何东西。
-
-## 9. 部署与分发
-
-- DLL 由用户放进 `PlugIn\PAINT`，agent 不写安装目录、不替用户重启 CSP。
-- 两种分发形态：
-  - 外部服务版：DLL + JSON 配置 + 本机服务（HTTP / MessagePack），模型路径可配。
-  - 打包版：DLL + ONNX 运行时 + 模型一起放进 `PlugIn\PAINT`，随 CSP 分发。
-- 打包版的运行时 DLL 统一改名 `.bin`（如 `onnxruntime.bin`），避免 CSP 把它们当插件扫描。
-- 服务进程用 Job 对象绑定：CSP 正常退出时主动停服务，崩溃/强杀时 Job 一起回收，避免孤儿进程。
-- 端口自动挑空闲的；模型从 DLL 同目录加载；首次运行生成真实 DLL 名的运行时，同盘优先硬链接，没有写权限时退回 `%LOCALAPPDATA%`。
-
-## 10. 构建环境
+## 9. 构建环境
 
 - Windows x64 + MSVC，编译脚本是 `.bat`，内部调 `vcvars64.bat`；换机器要改脚本里的 VS 路径。
 - `call vcvars64.bat` 之前先 `set "PATH=%SystemRoot%\System32;%PATH%"`：agent shell 的 PATH 可能不含 System32，vcvars 靠 `reg`/`where` 探测 SDK 会静默失败，症状是找不到 `crtdbg.h` / `winapifamily.h` / `kernel32.lib` / `rc.exe`。
 - `cl` 必须加 `/utf-8`，否则中文注释会让 MSVC 解析报错。
-- 各插件附带的 `sdk/TriglavPlugInSDK` 是只读参考，不要改。
+- 各插件附带的 `sdk/TriglavPlugInSDK` 是 CELSYS 官方头文件，只读参考，不要改。
+- 共享层只能源码级复用（编进各插件），不产出 helper DLL——CSP 会把 `PlugIn\PAINT` 下每个 DLL 当插件扫描。

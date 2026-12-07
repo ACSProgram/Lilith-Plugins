@@ -7,18 +7,20 @@
 | 目录 | 插件 | 形态 | 当前状态 |
 | --- | --- | --- | --- |
 | `Ben3Cutout` | BEN3 抠图（ONNX 推理，输出黑白图） | 滤镜 DLL，外部服务版 + 打包版 | 可用；无预览，输出后需在 CSP 里做一次「亮度转不透明度」 |
-| `ColorBridge` | 颜色桥：主色/副色读写、颜色历史、热键事件通道 | 进程内插件 + 本机命名管道，另有注入调试形态 | 0.8.0，插件形态已实机验证读写往返、事件通道与稳定性 |
-| `LightGrade` | LR 风格调色（曝光/对比/高光阴影/清晰度/去朦胧等） | 滤镜 DLL，带自测与照片试跑工具 | 0.4.2，面板与预览可用 |
-| `LutGrade` | `.cube` LUT 调色（3D/1D） | 滤镜 DLL，带自测 | 0.1.6，分块处理大图，按钮选文件 + 强度，预览可用 |
-| `MixGrade` | LR 混色器风格（6 固定色相带的色相/饱和度/明度） | 滤镜 DLL，带自测 | 0.1.3，分块处理大图，6 色相带与预览可用；点颜色暂未做 |
+| `ColorBridge` | 颜色桥：主色/副色读写、颜色历史、热键事件通道 | 进程内插件 + 本机命名管道，另有注入调试形态 | 可用；插件形态已实机验证读写往返、事件通道与稳定性 |
+| `LightGrade` | LR 风格调色（曝光/对比/高光阴影/清晰度/去朦胧等） | 滤镜 DLL，带自测与照片试跑工具 | 可用；面板与预览正常 |
+| `LutGrade` | `.cube` LUT 调色（3D/1D） | 滤镜 DLL，带自测 | 可用；分块处理大图，按钮选文件 + 强度，预览正常 |
+| `MixGrade` | LR 混色器风格（6 固定色相带的色相/饱和度/明度） | 滤镜 DLL，带自测 | 可用；分块处理大图，6 色相带与预览正常；点颜色暂未做 |
+
+版本号以各插件目录内 `.rc` 文件为唯一来源，本文件不重复。
 
 ## 仓库结构
 
 ```text
 Plugins/
-  AGENTS.md          agent 工作规则（提交、边界、文档约定）
+  AGENTS.md          agent 工作规则（边界、流程、git、文档约定）
   README.md          本文件：项目概览
-  docs/              通用经验：CSP 插件开发、逆向方法
+  docs/              跨插件通用经验：CSP 插件开发、逆向方法、过程归档
   Ben3Cutout/        抠图滤镜
   ColorBridge/       颜色桥 + 事件通道（另有 docs/ 逆向结论）
   LightGrade/        调色滤镜
@@ -42,7 +44,7 @@ Plugins/
 | --- | --- | --- |
 | Ben3Cutout | `Ben3Cutout\build\compile.bat`（外部服务版）、`build\compile_bundled.bat`（打包版） | 滤镜 → Lilith → BEN3 抠图 |
 | ColorBridge | `ColorBridge\bridge\build\compile_plugin.bat` | 无菜单；启动即加载，客户端走本机管道 |
-| LightGrade | `LightGrade\build\compile.bat` | 滤镜 → Lilith → 调色（Lightroom 风格） |
+| LightGrade | `LightGrade\build\compile.bat` | 滤镜 → Lilith → 调色（LR 风格） |
 | LutGrade | `LutGrade\build\compile.bat` | 滤镜 → Lilith → LUT 调色 |
 | MixGrade | `MixGrade\build\compile.bat` | 滤镜 → Lilith → 混色器（LR 风格） |
 
@@ -50,10 +52,18 @@ Plugins/
 
 ## 文档地图
 
-- `docs/plugin-dev.md`：CSP FilterPlugIn 的开发经验——插件加载与 ABI、初始化顺序、属性面板、预览协议、像素读写、失败处理、崩溃坑速查。
-- `docs/reverse-engineering.md`：逆向经验——对象定位、动态验证手段、线程与消息编组、已排除方向、稳定性与记录规范。
+跨插件：
+
+- `docs/plugin-dev.md`：CSP FilterPlugIn 开发经验——插件加载与 ABI、初始化顺序、属性面板、预览协议、像素读写、色彩、失败处理、崩溃坑速查、构建环境。
+- `docs/reverse-engineering.md`：逆向方法——对象定位、动态验证手段、线程与消息编组、已排除方向、稳定性与记录规范。目前只有 ColorBridge 用到。
+- `docs/archive/`：顶层过程记录与事故复盘（结论已提炼进正文，这里只留证据）。
+
+各插件：
+
 - `ColorBridge/docs/reverse-engineering.md`：颜色相关的具体 RVA 表与结论（按插件版本维护，升级后先做签名校验）。
 - `ColorBridge/docs/bridge.md`：桥接架构、协议、实测数据与事故结论。
+- `ColorBridge/docs/archive/`：原始过程记录。
+- `MixGrade/docs/architecture.md`：参数模型、色相权重、色彩空间、管线顺序与校准方法。
 
 ## 未完成计划
 

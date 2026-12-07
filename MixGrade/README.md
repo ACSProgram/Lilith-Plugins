@@ -1,77 +1,85 @@
-# MixGrade
+# MixGrade — CSP 滤镜：Lightroom 混色器风格（6 固定色相带）
 
-CSP 滤镜插件，Lightroom Color Mixer 风格：6 个固定色相带（红、黄、绿、青、蓝、品红），每个带可调色相 / 饱和度 / 明度。
+6 个固定色相带（红、黄、绿、青、蓝、品红），每个带可调色相 / 饱和度 / 明度。菜单入口：`滤镜 → Lilith → 混色器（LR 风格）`。
 
-当前 v0.1.3 已接通真实像素处理：分块读源图层、按 HSL 色相带调色、写回目标图层，支持预览、选区和灰度图层。点颜色已移除，暂不做。
+## 当前状态
 
-## 功能
+**0.1.3**，可用。分块处理大图，6 色相带与预览正常，支持选区与灰度图层。点颜色已移除，暂不做。
 
-- 一个“颜色”下拉，6 个选项：红、黄、绿、青、蓝、品红。
-- 三条滑块（色相 / 饱和度 / 明度，-100～+100）只改当前颜色带。
+## 功能 / 参数
+
+| 参数 | 范围 | 说明 |
+| --- | --- | --- |
+| 颜色 | 红 / 黄 / 绿 / 青 / 蓝 / 品红 | 下拉，决定下面三条滑块作用于哪个色相带 |
+| 色相 | -100 ~ +100 | 只改当前色相带，满量程约 ±30° |
+| 饱和度 | -100 ~ +100 | 只改当前色相带 |
+| 明度 | -100 ~ +100 | 只改当前色相带，满量程约 ±1.5 EV |
+| 复位 | 按钮 | 只清零**当前颜色这一页的 3 个值**，其他颜色保持不动，并立即刷新预览 |
+
 - 相邻色相带用 cos² 权重平滑过渡，不会出现硬分桶。
 - 色相/饱和度在 gamma sRGB 的 HSL 里算；明度在线性光里做等比增益，避免洗淡颜色。
 - 低饱和像素有门控，灰色不会被染色。
 - 出色彩域时按保色相降饱和压回，输出带 4×4 Bayer 抖动。
-- 复位按钮只清零当前颜色这一页的 6 个值（色相/饱和度/明度），其他颜色保持不动，并立即刷新预览。
 
-## 分块路径
+## 构建
+
+```bat
+build\compile.bat
+```
+
+产物 `build\plugin\MixGrade.dll`。
+
+## 安装
+
+1. 关闭 CSP。
+2. 把 `build\plugin\MixGrade.dll` 放进：
+
+   ```text
+   D:\Painting\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\PlugIn\PAINT\
+   ```
+
+3. 启动 CSP，`滤镜 → Lilith → 混色器（LR 风格）`。
+
+## 用法
+
+选中 RGB 或灰度栅格图层 → 打开滤镜 → 在下拉里选颜色 → 拖三条滑块 → 确定落图。结果覆盖当前层，可撤销。
+
+## 实现要点
 
 - 逐块 `getBlockImageProc` 读源、写目标，每块处理完立刻 `updateDestinationOffscreenRect`，预览按块刷新。
 - 无选区、源与目标都是 RGBA 直排时，源块整段拷进目标块就地计算，省掉一次 gather/scatter；选区、灰度、通道重排仍走中间缓冲。
 - 色相权重、色相偏移、饱和度/曝光增益按当次参数预计算成 2048 段色相表（线性插值），每像素不再做 cos/sin/pow；参数不变时表在线程内复用。
-- 大块按行摊到复用的工作线程池（同 LightGrade 的做法）；面积小于 16384 像素或行数不足 32 时强制单线程。
-- 抖动用绝对坐标，分块边界不出现接缝；`test/` 有整体（多线程） vs 64×64 分块（单线程）逐字节一致的自测。
+- 大块按行摊到复用的工作线程池；面积小于 16384 像素或行数不足 32 时强制单线程。
+- 抖动用绝对坐标，分块边界不出现接缝。
+- `GamutMapLinear` 对 1e-4 级越界只裁剪、不触发整颗去饱和：表插值会把贴顶点像素带到阈值附近，硬阈值会造成亮度跳变。
+- 复位与换色都在运行阶段（`Start` 之后）统一处理，回调里只置标记；复位按钮会回写当前页三个滑块并强制发 `Modify`。
+- 离线实测（4096×4096 RGBA，单遍）：优化前约 1283 ms，优化后约 118 ms；与逐像素精确公式相比最大偏差 1 个码值。
 
-离线实测（4096×4096 RGBA，单遍）：优化前约 1283 ms，优化后约 118 ms；与逐像素精确公式相比最大偏差 1 个码值。
-
-## 目录
-
-```
-MixGrade/
-├─ plugin/            滤镜实现、核心、资源
-├─ build/             构建脚本与产物（产物不入库）
-├─ test/              离线自测
-├─ docs/              正式文档
-├─ sdk/               CELSYS TriglavPlugInSDK
-└─ _design_tmp/       设计草案（gitignore，不入库）
-```
-
-## 构建
-
-```
-build\compile.bat        # 生成 build\plugin\MixGrade.dll
-build\compile_test.bat   # 生成 build\mixgrade_selftest.exe
-```
-
-Visual Studio 路径沿用 LightGrade 的 `vcvars64.bat`。构建产物已被 `.gitignore` 覆盖。
-
-## 安装
-
-由用户自行把 `build\plugin\MixGrade.dll` 放进 CSP 的 `PlugIn\PAINT`，重启 CSP。agent 不写 `D:\Painting\CELSYS`。
-
-日志：`%LOCALAPPDATA%\Lilith-MixGrade.log`。
-
-## 已按文档规避的坑
-
-- 设置了 property 回调，否则宿主刷新属性会空指针。
-- 不调用 `setItemStoreValueProc`（5.1.1.0 上会崩属性面板）。
-- PushButton 注册时给了 min/max。
-- 参数在 `ProcessStateStart` 之后读取，Start 前不读。
-- 回调里不读、不写属性值；只置标记并在运行阶段统一处理。
-- 同一 pass 内合并滑杆的 Modify；按钮动作强制发 Modify，不被合并吞掉。
-- 收到 Exit/Restart 时直接结束本轮，不补发 End；稳定完成才发 End。
-- 全部走 `getBlockImageProc` 分块读写，不用整幅 `getBitmapProc`。
-- 每块校验 rect / rowBytes / pixelBytes / 通道索引；灰度只写单通道。
-- 有选区时只写选区内，按 mask 混合。
-
-## 当前限制
+## 已知限制
 
 - 点颜色已移除，暂不做。
 - 色相满量程固定 ±30°，明度固定 ±1.5 EV，尚未和 LR 校准。
 - 6 色比 LR 少橙/紫，红黄之间过渡会比 LR 粗。
-- 未做 8bit 输入的色域外软裁剪以外的特殊色域处理。
+- 未做 8bit 输入色域外软裁剪以外的特殊色域处理。
+- 切换颜色后滑块回写发生在运行阶段，若宿主在 `Start` 后立即重入属性回调，可能多触发一次预览（已用 `updatingUi` 挡回调，仍需实机观察）。
 
-## 文档
+## 自测
 
-- 正式文档：`docs/`
-- 设计草案：`_design_tmp/framework-design.md`（未入库）
+```bat
+build\compile_test.bat
+build\mixgrade_selftest.exe
+```
+
+覆盖：默认恒等（逐字节不变）、非法 buffer / 短 stride 拒绝、6 带寻址、色相 +100 落点、饱和度 -100 去色、明度 +100 提亮、绿色带不被误伤，以及**整体（多线程）vs 64×64 分块（单线程）逐字节一致**。多线程和抖动原点都靠这条兜底。
+
+## 日志
+
+```text
+%LOCALAPPDATA%\Lilith-MixGrade.log
+```
+
+记录初始化、每个 pass 的参数读取情况、复位请求和单次运行耗时。
+
+## 文档索引
+
+- `docs/architecture.md`：参数模型、色相权重公式、色彩空间与管线顺序、校准方法、已知风险。

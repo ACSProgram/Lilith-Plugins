@@ -1,0 +1,27 @@
+# 换行与二进制标记。
+# 刻意不写 `* text=auto`：那会让全仓一次性重规范化，产生与主题无关的巨型 diff。
+# 只声明真正需要固定的类型，其余交给各机器的 core.autocrlf。
+
+# Windows 脚本与资源脚本必须是 CRLF，否则 cmd/rc 可能报错。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.rc  text eol=crlf
+
+# 二进制：禁止 git 做换行转换，避免误判为文本后在 diff 里乱码或损坏。
+*.bmp binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.exe binary
+*.dll binary
+*.lib binary
+*.exp binary
+*.obj binary
+*.res binary
+*.pdb binary
+*.ilk binary
+*.onnx binary
+
+# .cube 是纯文本，但必须逐字节保持原样（数值精度），不做换行转换。
+*.cube -text

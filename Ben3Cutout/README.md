@@ -1,85 +1,24 @@
-# BEN3 Cutout
+# Ben3Cutout — CSP 滤镜：BEN3 抠图（输出黑白图）
 
-CSP 滤镜插件：把当前栅格图层做 BEN3 抠图，输出**黑白图**——主体黑色、背景白色，alpha 不变。
+把当前栅格图层做 BEN3 抠图，输出**黑白图**——主体黑色、背景白色，alpha 不变。之后在 CSP 里执行 `亮度转不透明度`（白变透明、黑保留），就得到抠图结果。
 
-之后在 CSP 里执行 `亮度转不透明度`（白变透明、黑保留），就得到抠图结果。
+菜单入口：`滤镜 → Lilith → BEN3 抠图`（打包版显示为 `BEN3 抠图（打包版）`）。
 
----
+## 当前状态
 
-## 目录
+**0.1.0**，可用。外部服务版与打包版各产出一个 DLL，可以并存。没有预览，推理期间 CSP 界面会卡住。
 
-- `plugin/` 外部服务版源码、资源、配置样例
-- `bundled/` 打包版源码（自带服务进程管理，无 JSON）
-- `sdk/TriglavPlugInSDK/` 官方 CELSYS FilterPlugIn SDK 头文件（仅用于编译）
-- `build/compile.bat` 编译外部服务版
-- `build/compile_bundled.bat` 编译打包版
-- `build/compile_test.bat` 编译独立自测程序
-- `test/` 自测程序和本地 mock 服务
-- `dist/` 打包版的 DLL、服务、模型（体积大，不进 Git）
+> 二进制里的版本资源仍是官方滤镜模板的 `CELSYS 5.1.2.0`（历史原因），所以 DLL 属性里看不到 `0.1.0`。改成 `Lilith` + 自有版本留到共享层重构（阶段 4）一起做并冒烟验证。
 
-## 编译
+## 功能 / 参数
 
-```bat
-build\compile.bat
-```
+| 参数 | 范围 | 说明 |
+| --- | --- | --- |
+| 边缘羽化 | 0–100 px | 默认取配置里的 `feather`，面板里可改 |
 
-产物：
+### 配置（仅外部服务版）
 
-```text
-build\plugin\Ben3Cutout.dll
-build\plugin\Ben3Cutout.json
-```
-
-## 安装
-
-1. 关闭 CSP。
-2. 把 `Ben3Cutout.dll` 和 `Ben3Cutout.json` 一起放进：
-
-   ```text
-   D:\Painting\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\PlugIn\PAINT\
-   ```
-
-3. 启动 CSP，菜单里应出现 `滤镜 → Lilith → BEN3 抠图`。
-
-> 我不直接写 CSP 安装目录，DLL 由你自己放。
-
-## 打包版（自带服务与模型）
-
-除了上面的外部服务版，另有一个独立的打包版，适合把整套东西放进 `PlugIn\PAINT` 随 CSP 一起分发：
-
-```text
-PlugIn\PAINT\
-  Ben3CutoutBundled.dll
-  OnnxRuntimeEngine\
-    Lilith-OnnxRuntimeEngine-Server.exe
-    *.bin
-  model\ben3_fp32_opt.onnx
-```
-
-- 不需要 `Ben3Cutout.json`。
-- `OnnxRuntimeEngine` 里的运行库统一改成 `.bin`（例如 `onnxruntime.bin`），CSP 不会把它们当插件 DLL 扫描。
-- 第一次执行滤镜时，DLL 在 `PlugIn\Ben3CutoutRuntime`（PAINT 的同级目录）生成真实 `.dll` 名字的运行时；同盘优先用硬链接，不复制 1.4GB。没有写权限时退回 `%LOCALAPPDATA%\Lilith-Ben3Cutout-Bundled\runtime`。
-- 端口自动从 `18767–18820` 里挑空闲的，再回退到系统临时端口。
-- 模型固定从 DLL 同目录的 `model\ben3_fp32_opt.onnx` 加载。
-- CSP 正常退出时直接停掉这个服务进程；插件崩溃或 CSP 被强杀时，Job 对象会一起杀掉子进程，避免孤儿服务。
-- 打包版滤镜名是 `BEN3 抠图（打包版）`，模块 ID 和 DLL 名都与外部版不同，可以并存，互不覆盖。
-- 编译：`build\compile_bundled.bat`，输出 `dist\Ben3CutoutBundled.dll`。
-
-`dist` 目录只用于打包，体积大，不进 Git。
-
-## 用法
-
-1. 选中要做抠图的**彩色或灰度栅格图层**。
-2. 想保留原图就先复制一层，在副本上执行。
-3. 执行 `滤镜 → Lilith → BEN3 抠图`。
-4. 需要的话调 `边缘羽化`（0–100 px），确定。
-5. 执行 `编辑 → 亮度转不透明度`（日文：`輝度を不透明度に変換`）。
-
-结果：主体黑色不透明，背景白色变透明。
-
-## 配置
-
-配置文件和 DLL 同目录：`Ben3Cutout.json`。改完重启 CSP 生效。
+配置文件和 DLL 同目录：`Ben3Cutout.json`，改完重启 CSP 生效。打包版不需要这个文件。
 
 ```json
 {
@@ -97,8 +36,6 @@ PlugIn\PAINT\
   "logPath": ""
 }
 ```
-
-字段说明：
 
 | 字段 | 说明 |
 | --- | --- |
@@ -123,59 +60,92 @@ PlugIn\PAINT\
 
 这只在服务端的工作目录正好是 `F:\Programs\Lilith Server` 时有效。服务端从别处启动时请用绝对路径，否则会报 `Unable to access 'path'`。`modelPathBase: plugin` 可相对 DLL 目录解析，但跨盘时仍建议绝对路径。
 
-## 与官方滤镜的兼容性
+## 构建
 
-初始化顺序按 `PlugIn\PAINT` 里的官方滤镜（反汇编 Dust/GaussBlur 核对）：
-
-1. `hostVersion >= 2` 才继续；
-2. 设置分类/名称 → 预览开关 → 目标图层类型；
-3. 创建属性 → `setPropertyProc` → **`setPropertyCallBackProc`** → 释放属性；
-4. 不调用 `PropertyService2::setItemStoreValueProc`，参数由插件读取当前属性值。
-
-官方滤镜不调用 `setUseBlankImageProc`，本插件也不调用。属性回调必须存在，否则 CSP 在打开滤镜时可能调用空指针（BEX64 / c0000005）。
-
-## 空闲自动卸载
-
-插件自己带一个后台定时器，不依赖服务端：
-
-- 默认 `idleUnloadMs = 600000`，即最后一次 BEN3 推理后 10 分钟没有再次使用，就 `POST /unload` 让服务端释放 BEN3 显存；
-- 每 30 秒检查一次（`idleUnloadMs` 调小时检查间隔也会缩短）；
-- 正在推理时不会卸载：定时器和滤镜执行共用一把锁；
-- 卸载失败（服务端没开、超时）不会反复刷请求，5 分钟后重试；
-- 下次再执行滤镜会自动 `/health` + `/load`，重新加载模型；
-- 插件退出时先停掉并 join 这个线程；CSP 正常关闭时还会在 `ModuleTerminate` 里用 2 秒短超时补一次 `POST /unload`，尽量把显存一起释放；
-- 强制结束进程、崩溃退出时插件代码没有机会执行，这种场景无法靠插件卸载；
-- `idleUnloadMs = 0` 关闭自动卸载；`autoLoad = false` 时也不会自动卸载。
-
-## 异常处理
-
-插件里所有失败都只返回 `Failed`，不会抛到 CSP：
-
-- 端口不通 / 服务没启动：明确提示 host:port，不重试、不卡死。
-- `/load` 失败（模型路径不存在、文件损坏、显存不足）：把服务端返回的 message 带出来。
-- `/infer` 超时：WinHTTP 超时后退出，返回失败。
-- 响应不是合法 MessagePack / 缺 `alpha` / alpha 不是 1024×1024 float：拒绝写入，图层保持不动。
-- alpha 里有 NaN/Inf：按 0 处理并记日志。
-- 通道类型不支持、选中的是图层蒙版、选区读不到：直接放弃，不写像素。
-- 所有分块访问都校验 rect / rowBytes / channel index，越界只跳过该分块。
-- 入口 `TriglavPluginCall` 外层兜 `try/catch(...)`，异常也只记日志 + 返回失败。
-
-失败时不弹系统窗口，只写日志并返回 `Failed`，由 CSP 自己处理失败。官方 FilterPlugIn SDK 没有提供插件调用宿主对话框的接口。
-
-日志默认：
-
-```text
-%LOCALAPPDATA%\Lilith-Ben3Cutout.log
+```bat
+build\compile.bat          :: 外部服务版
+build\compile_bundled.bat  :: 打包版
+build\compile_test.bat     :: 独立自测
 ```
 
-## 独立自测（不启动 CSP）
+产物：
+
+```text
+build\plugin\Ben3Cutout.dll     + build\plugin\Ben3Cutout.json   （外部服务版）
+dist\Ben3CutoutBundled.dll      + dist\OnnxRuntimeEngine + dist\model  （打包版）
+```
+
+## 安装
+
+外部服务版：
+
+1. 关闭 CSP。
+2. 把 `Ben3Cutout.dll` 和 `Ben3Cutout.json` 一起放进：
+
+   ```text
+   D:\Painting\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\PlugIn\PAINT\
+   ```
+
+3. 启动 CSP，菜单里应出现 `滤镜 → Lilith → BEN3 抠图`。
+
+## 打包版
+
+另有一个独立的打包版，适合把整套东西放进 `PlugIn\PAINT` 随 CSP 一起分发：
+
+```text
+PlugIn\PAINT\
+  Ben3CutoutBundled.dll
+  OnnxRuntimeEngine\
+    Lilith-OnnxRuntimeEngine-Server.exe
+    *.bin
+  model\ben3_fp32_opt.onnx
+```
+
+- 不需要 `Ben3Cutout.json`。
+- `OnnxRuntimeEngine` 里的运行库统一改成 `.bin`（例如 `onnxruntime.bin`），CSP 不会把它们当插件 DLL 扫描。
+- 第一次执行滤镜时，DLL 在 `PlugIn\Ben3CutoutRuntime`（PAINT 的同级目录）生成真实 `.dll` 名字的运行时；同盘优先用硬链接，不复制 1.4 GB。没有写权限时退回 `%LOCALAPPDATA%\Lilith-Ben3Cutout-Bundled\runtime`。
+- 端口自动从 `18767–18820` 里挑空闲的，再回退到系统临时端口。
+- 模型固定从 DLL 同目录的 `model\ben3_fp32_opt.onnx` 加载。
+- CSP 正常退出时直接停掉这个服务进程；插件崩溃或 CSP 被强杀时，Job 对象会一起杀掉子进程，避免孤儿服务。
+- 打包版滤镜名是 `BEN3 抠图（打包版）`，模块 ID 和 DLL 名都与外部版不同，可以并存，互不覆盖。
+- 编译：`build\compile_bundled.bat`，输出 `dist\Ben3CutoutBundled.dll`。
+
+`dist` 目录只用于打包，体积大，不进 Git。
+
+## 用法
+
+1. 选中要做抠图的**彩色或灰度栅格图层**。
+2. 想保留原图就先复制一层，在副本上执行。
+3. 执行 `滤镜 → Lilith → BEN3 抠图`。
+4. 需要的话调 `边缘羽化`，确定。
+5. 执行 `编辑 → 亮度转不透明度`（日文：`輝度を不透明度に変換`）。
+
+结果：主体黑色不透明，背景白色变透明。
+
+## 实现要点
+
+- 初始化顺序按 `PlugIn\PAINT` 里的官方滤镜（反汇编 Dust/GaussBlur 核对）：`hostVersion >= 1` 才继续 → 设置分类/名称 → 预览开关 → 目标图层类型 → 创建属性 → `setPropertyProc` → `setPropertyCallBackProc` → 释放属性。不调用 `setItemStoreValueProc`，也不调用 `setUseBlankImageProc`。
+- 原始图层按宿主图块读取并缩小到最长边不超过 1024，再执行一次 BEN3 推理；结果按宿主图块上采样写回。超大图不受固定像素数限制，但推理本身仍是单次 1024 边长输入。
+- 插件自带空闲卸载线程，不依赖服务端：默认最后一次推理后 10 分钟 `POST /unload`；每 30 秒检查一次（`idleUnloadMs` 调小时间隔也缩短）；推理与卸载共用一把锁；卸载失败 5 分钟后重试。
+- 打包版与外部服务版的差异只在服务生命周期与配置来源：打包版自己拉起并停止服务进程，外部版依赖外部服务。
+
+## 已知限制
+
+- 只支持彩色（RGB）和灰度栅格图层；不支持 CMYK、二值、向量、文字、3D、调整层。
+- 不能在插件里新建图层或蒙版；输出是覆盖当前层像素（有撤销）。
+- 不能在插件里直接创建选区；有选区时只写选区内。
+- 滤镜同步执行，推理期间 CSP 界面会卡住；没有预览。
+- 输出是黑白图，不是直接带 alpha；需要你在 CSP 里执行一次 `亮度转不透明度`。
+- 强制结束进程或崩溃退出时插件代码没有机会执行，服务进程靠 Job 对象回收。
+
+## 自测
 
 ```bat
 build\compile_test.bat
 build\ben3_selftest.exe 127.0.0.1 18766
 ```
 
-它自己生成一张 1024×1024 测试图，走完整的 HTTP + MessagePack + BMP 流程，并检查中心/角落 alpha。
+自己生成一张 1024×1024 测试图，走完整的 HTTP + MessagePack + BMP 流程，并检查中心/角落 alpha。
 
 没有 BEN3 服务时，可以先用 mock 验证编解码：
 
@@ -184,11 +154,24 @@ python test\mock_server.py 18799
 build\ben3_selftest.exe 127.0.0.1 18799
 ```
 
-## 已知限制
+打包版另有 `build\bundled_selftest.exe`（验证打包服务进程的启动/停止）。
 
-- 只支持彩色（RGB）和灰度栅格图层；不支持 CMYK、二值、向量、文字、3D、调整层。
-- 不能在插件里新建图层或蒙版；输出是覆盖当前层像素（有撤销）。
-- 不能在插件里直接创建选区；有选区时只写选区内。
-- 滤镜同步执行，推理期间 CSP 界面会卡住；没有预览。
-- 原始图层按宿主图块读取并缩小到最长边不超过 1024，再执行一次 BEN3 推理；结果按宿主图块上采样写回。超大图不再受固定像素数限制，但 BEN3 推理本身仍是单次 1024 边长输入。
-- 目前是黑白图输出，不是直接带 alpha；需要你在 CSP 里执行一次 `亮度转不透明度`。
+## 日志
+
+外部服务版：
+
+```text
+%LOCALAPPDATA%\Lilith-Ben3Cutout.log
+```
+
+打包版（两个 DLL 分开写，避免抢同一个文件）：
+
+```text
+%LOCALAPPDATA%\Lilith-Ben3Cutout-Bundled.log
+```
+
+失败只写日志并返回 `Failed`，不弹系统窗口——官方 FilterPlugIn SDK 没有提供插件调用宿主对话框的接口。
+
+## 文档索引
+
+本插件没有独立 `docs/`。跨插件的宿主机制见 `../docs/plugin-dev.md`。

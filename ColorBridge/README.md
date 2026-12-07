@@ -2,7 +2,9 @@
 
 给 CLIP STUDIO PAINT EX 5.1.1.0 x64 提供"外部进程读写主色/副色、读取颜色历史"的能力。不依赖官方 SDK（官方 SDK 没有颜色接口），通过进程内 DLL + 本机命名管道（JSON Lines）实现。
 
-当前状态：插件形态与注入形态都可读写。插件形态（`WH_GETMESSAGE` 钩子编组、钩子只由常驻线程安装、不子类化主窗口）已在 v10 构建上实机验证 `ping`/`get`/`get_sub`/`set`/`set_sub`/`status`/`history` 的往返与写后读回，同一连接连发 200 次 `get` p50 0.05 ms（过程记录见 `docs/archive/bridge-tests-and-incidents.md`）。
+## 当前状态
+
+**0.8.0**，可用。插件形态与注入形态都可读写。插件形态（`WH_GETMESSAGE` 钩子编组、钩子只由常驻线程安装、不子类化主窗口）已在 v10 构建上实机验证 `ping`/`get`/`get_sub`/`set`/`set_sub`/`status`/`history` 的往返与写后读回，同一连接连发 200 次 `get` p50 0.05 ms（过程记录见 `docs/archive/bridge-tests-and-incidents.md`）。
 
 ## 目录
 
@@ -52,7 +54,7 @@ python bridge\bench\bench_client.py
 ## 重要结论
 
 - 主色不是可读写的数值字段，必须走 CSP 内部的 saver 读取函数（RVA `0x1BFE280`）和 type 1 提交函数（RVA `0x1C00B40`，第二参数是槽索引）。副色是同一数组的索引 1。
-- 插件 DLL 想过校验，必须带版本资源（5.1.2.0 / CELSYS）。`TriglavPluginCall` 对 `0x101` 按成功初始化返回（写不透明实例、不注册滤镜），CSP 才不会弹提示框。
+- 插件 DLL 必须带 `VERSIONINFO` 版本资源，否则 CSP 拒绝加载；**具体位号不敏感**——本插件用 `CELSYS 5.1.2.0`，三个滤镜插件用 `Lilith 0.x`，都能加载。`TriglavPluginCall` 对 `0x101` 按成功初始化返回（写不透明实例、不注册滤镜），CSP 才不会弹提示框。
 - 全内存 RGB/Lab/XYZ 搜索、ICC PCS 缓存、已列出的 vtable 槽 hook 均已排除，不要重复。详见 `docs/reverse-engineering.md` 第 5、6 节。
 - 版本锁定 5.1.1.0：升级后桥接会校验失败并拒绝调用，不会乱写。
 - 热键走独立事件通道（`docs/bridge.md` §10）：低层键盘钩子装在本进程，只处理 CSP 前台时的按键，不是全局热键；修饰键精确匹配，没有绑定时不装钩子。事件用重叠写推送，客户端不读不会拖住 CSP。已实机验证（投递、`Ctrl+S` 不误触、多客户端隔离、编辑态门控）。
