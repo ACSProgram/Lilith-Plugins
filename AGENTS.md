@@ -88,3 +88,4 @@
 
 - `git` 不在 PATH，直接调用 `C:\Program Files\Git\cmd\git.exe`。
 - Windows + PowerShell 7，构建脚本是 `.bat`。
+- agent shell 的 `PATH` 可能不含 `System32`，`vcvars64.bat` 内部的 `reg`/`where` 会静默失败，导致它探测不到 Windows SDK（`crtdbg.h`、`winapifamily.h`、`kernel32.lib`、`rc.exe` 全部缺失）。各插件的 build 脚本已在 `call vcvars64.bat` 前补 `set "PATH=%SystemRoot%\System32;%PATH%"`，不要删掉；新加构建脚本也照这个写法。

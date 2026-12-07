@@ -103,5 +103,6 @@
 ## 10. 构建环境
 
 - Windows x64 + MSVC，编译脚本是 `.bat`，内部调 `vcvars64.bat`；换机器要改脚本里的 VS 路径。
+- `call vcvars64.bat` 之前先 `set "PATH=%SystemRoot%\System32;%PATH%"`：agent shell 的 PATH 可能不含 System32，vcvars 靠 `reg`/`where` 探测 SDK 会静默失败，症状是找不到 `crtdbg.h` / `winapifamily.h` / `kernel32.lib` / `rc.exe`。
 - `cl` 必须加 `/utf-8`，否则中文注释会让 MSVC 解析报错。
 - 各插件附带的 `sdk/TriglavPlugInSDK` 是只读参考，不要改。
