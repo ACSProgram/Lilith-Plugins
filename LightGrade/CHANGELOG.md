@@ -1,5 +1,33 @@
 # CHANGELOG
 
+## 0.4.3 — 2026-12-07
+
+- 修复滑杆回调固定返回 `NoModify` 导致预览不重算的问题；按 LUT 插件方式合并同一 pass 的重复通知，并在收到 `Restart` 后重跑且不重复发送 `Start`。
+- `ProcessStateStart` 后读取当前属性；处理器检查 `Start`、`Continue` 和 `End` 的返回值，收到 `Exit` / `Restart` 时不把当前 pass 当作正常完成。
+- 版本 0.4.3.0。
+
+## 0.4.2 — 2026-12-06
+
+- 关闭 `setItemStoreValueProc`。0.4/0.4.1 一开这个标志，打开面板就崩（日志只有 init、没有 run，WER: BEX64 / 模块 unknown）；0.3 不开时面板能正常打开。
+- 参数改由 `PropertyCallBack` 在 ValueChanged / ValueCheck 时读出来存进 `PluginState::live`，`FilterRun` 读到全 0 就用这份缓存，日志里 `cache=1` 表示走了缓存。
+- 保留 0.4 的分块直写读写与 read/core/write 分段耗时日志。
+- 版本 0.4.2.0。
+
+## 0.4.1 — 2026-12-06
+
+- 撤掉 0.4 新增的「重置全部」PushButton。它在 0.4 里既没给 min/max，属性面板创建时宿主直接崩（WER：BEX64 / StackHash / 模块 unknown），且日志里连一条 `run` 都没有，说明崩在对话框构建阶段而不是像素处理。
+- 日志每行加本地时间戳，方便和 Windows 事件日志里的崩溃时间对齐。
+- 版本 0.4.1.0。
+
+## 0.4.0 — 2026-12-06
+
+- 修「完全没效果」：日志显示每次 run 的 14 个参数全是 0，滤镜因此走全零早退、原样返回。恢复 `setItemStoreValueProc(true)`（Ben3Cutout 注释确认官方内置滤镜也这么写），宿主才会把对话框里的值交给 FilterRun。
+- 加参数兜底：PropertyCallBack 每次改动都读一份参数缓存；RunFilter 读到的若全为 0 而缓存非 0，就用缓存。
+- 读写图层改回分块直写 `getBlockImageProc`（源读、目标写），放弃 `getBitmapProc`/`setBitmapProc` 整幅 bitmap —— 那条路在 CSP 6 上单次 2.5 s 以上，且写回不一定落到图层。
+- 日志按阶段拆分耗时：read / core / write 各自毫秒数，并记录参数读取项数 `got` 与是否走缓存 `cache`。
+- 加「重置全部」按钮，一键把 14 项归零（替代原来的「不记忆参数」）。
+- 版本 0.4.0.0。
+
 ## 0.3.0 — 2026-12-06
 
 - 修预览：宿主返回 `Exit`/`Restart` 时不再调用 `ProcessStateEnd`。之前把预览运行当成正常结束发给 CSP，导致改参数不刷新、取消预览后对话框直接关闭。

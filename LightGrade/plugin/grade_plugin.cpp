@@ -26,6 +26,10 @@ struct PluginState {
     std::wstring dllDir;
     int hostVersion = 0;
     std::wstring lastError;
+    bool inRun = false;
+    bool hasLiveParams = false;
+    bool modifyIssuedThisPass = false;
+    TriglavPlugInInt activeProcessState = 0;
 };
 
 static PluginState* g_state = nullptr;
@@ -83,6 +87,9 @@ static void LogLine(const char* fmt, ...) {
 
     FILE* f = _wfopen(path.c_str(), L"a");
     if (!f) return;
+    SYSTEMTIME stime = {};
+    GetLocalTime(&stime);
+    fprintf(f, "[%02d:%02d:%02d.%03d] ", (int)stime.wHour, (int)stime.wMinute, (int)stime.wSecond, (int)stime.wMilliseconds);
     va_list ap;
     va_start(ap, fmt);
     vfprintf(f, fmt, ap);
@@ -141,22 +148,12 @@ static bool CollectBlocks(TriglavPlugInOffscreenObject obj, TriglavPlugInOffscre
 }
 
 // 属性读取
-static float GetDecimal(TriglavPlugInPropertyService* ps, TriglavPlugInPropertyObject prop,
-                        int key, float def) {
-    if (!ps || !prop || !ps->getDecimalValueProc) return def;
-    TriglavPlugInDouble v = def;
-    if (ps->getDecimalValueProc(&v, prop, key) != kTriglavPlugInAPIResultSuccess) return def;
-    return (float)v;
-}
 
-static void ReadParams(TriglavPlugInServer* server, GradeParams& p) {
-    TriglavPlugInPropertyObject prop = nullptr;
-    TriglavPlugInFilterRunRecord* frr = server->recordSuite.filterRunRecord;
-    if (!frr || !frr->getPropertyProc) return;
-    if (frr->getPropertyProc(&prop, server->hostObject) != kTriglavPlugInAPIResultSuccess || !prop) return;
-
-    TriglavPlugInPropertyService* ps = server->serviceSuite.propertyService;
-    TriglavPlugInPropertyService2* ps2 = server->serviceSuite.propertyService2;
+// 从 property 对象读全部参数；返回成功读取的项数（14 项中小于 14 说明有项读不到）
+static int ReadParamsFrom(TriglavPlugInPropertyService* ps, TriglavPlugInPropertyService2* ps2,
+                          TriglavPlugInPropertyObject prop, GradeParams& p) {
+    if (!prop) return 0;
+    int got = 0;
 
     int profile = 0;
     bool gotProfile = false;
@@ -169,23 +166,66 @@ static void ReadParams(TriglavPlugInServer* server, GradeParams& p) {
     }
     if (!gotProfile && ps && ps->getIntegerValueProc) {
         TriglavPlugInInt v = 0;
-        if (ps->getIntegerValueProc(&v, prop, kPropProfile) == kTriglavPlugInAPIResultSuccess) profile = (int)v;
+        if (ps->getIntegerValueProc(&v, prop, kPropProfile) == kTriglavPlugInAPIResultSuccess) {
+            profile = (int)v;
+            gotProfile = true;
+        }
     }
     p.profile = (profile >= 0 && profile <= 3) ? profile : 0;
+    if (gotProfile) got++;
 
-    p.temp       = GetDecimal(ps, prop, kPropTemp, 0.f);
-    p.tint       = GetDecimal(ps, prop, kPropTint, 0.f);
-    p.exposure   = GetDecimal(ps, prop, kPropExposure, 0.f);
-    p.contrast   = GetDecimal(ps, prop, kPropContrast, 0.f);
-    p.highlights = GetDecimal(ps, prop, kPropHighlights, 0.f);
-    p.shadows    = GetDecimal(ps, prop, kPropShadows, 0.f);
-    p.whites     = GetDecimal(ps, prop, kPropWhites, 0.f);
-    p.blacks     = GetDecimal(ps, prop, kPropBlacks, 0.f);
-    p.texture    = GetDecimal(ps, prop, kPropTexture, 0.f);
-    p.clarity    = GetDecimal(ps, prop, kPropClarity, 0.f);
-    p.dehaze     = GetDecimal(ps, prop, kPropDehaze, 0.f);
-    p.vibrance   = GetDecimal(ps, prop, kPropVibrance, 0.f);
-    p.saturation = GetDecimal(ps, prop, kPropSaturation, 0.f);
+    struct Item { int key; float* dst; };
+    const Item items[] = {
+        { kPropTemp, &p.temp }, { kPropTint, &p.tint }, { kPropExposure, &p.exposure },
+        { kPropContrast, &p.contrast }, { kPropHighlights, &p.highlights }, { kPropShadows, &p.shadows },
+        { kPropWhites, &p.whites }, { kPropBlacks, &p.blacks }, { kPropTexture, &p.texture },
+        { kPropClarity, &p.clarity }, { kPropDehaze, &p.dehaze }, { kPropVibrance, &p.vibrance },
+        { kPropSaturation, &p.saturation }
+    };
+    for (const Item& it : items) {
+        *it.dst = 0.f;
+        if (!ps || !ps->getDecimalValueProc) continue;
+        TriglavPlugInDouble v = 0.0;
+        if (ps->getDecimalValueProc(&v, prop, it.key) == kTriglavPlugInAPIResultSuccess) {
+            *it.dst = (float)v;
+            got++;
+        }
+    }
+    return got;
+}
+
+static void ReadParams(TriglavPlugInServer* server, GradeParams& p, int* gotOut) {
+    *gotOut = 0;
+    TriglavPlugInPropertyObject prop = nullptr;
+    TriglavPlugInFilterRunRecord* frr = server->recordSuite.filterRunRecord;
+    if (!frr || !frr->getPropertyProc) return;
+    TriglavPlugInInt apiRes = frr->getPropertyProc(&prop, server->hostObject);
+    if (apiRes != kTriglavPlugInAPIResultSuccess || !prop) {
+        LogLine("getPropertyProc res=%ld prop=%p", (long)apiRes, (void*)prop);
+        return;
+    }
+
+    TriglavPlugInPropertyService* ps = server->serviceSuite.propertyService;
+    TriglavPlugInPropertyService2* ps2 = server->serviceSuite.propertyService2;
+    *gotOut = ReadParamsFrom(ps, ps2, prop, p);
+
+    // 读不全时逐项打印返回码，定位是「项不存在」还是「值读不出」
+    if (*gotOut < 14 && ps && ps->getDecimalValueProc) {
+        char codes[128] = {};
+        size_t pos = 0;
+        for (int key = kPropTemp; key <= kPropSaturation; key++) {
+            TriglavPlugInDouble v = 0.0;
+            TriglavPlugInInt rc = ps->getDecimalValueProc(&v, prop, key);
+            pos += (size_t)snprintf(codes + pos, sizeof(codes) - pos, "%d:%ld ", key, (long)rc);
+            if (pos >= sizeof(codes) - 16) break;
+        }
+        LogLine("decimal read codes %s", codes);
+        if (ps->getDecimalDefaultValueProc) {
+            TriglavPlugInDouble dv = -1.0;
+            TriglavPlugInInt rc = ps->getDecimalDefaultValueProc(&dv, prop, kPropExposure);
+            LogLine("exposure default rc=%ld v=%.2f", (long)rc, (double)dv);
+        }
+    }
 }
 
 static void Fail(PluginState* st, const wchar_t* msg) {
@@ -193,51 +233,13 @@ static void Fail(PluginState* st, const wchar_t* msg) {
     LogLine("ERROR: %s", WideToUtf8(msg).c_str());
 }
 
-// -----------------------------------------------------------------------------
-// 整块 offscreen 拷贝到插件 bitmap：块路径在稀疏图层上会产生海量小块，
-// 一次 1.6MP 图层能跑出几十秒。bitmap 拷贝是一次 memcpy 级别的操作。
-static bool CopyOffscreenToBitmap(TriglavPlugInBitmapService* bs, TriglavPlugInOffscreenService* os,
-                                  TriglavPlugInOffscreenObject obj, const RectI& rect,
-                                  int w, int h, int depth,
-                                  TriglavPlugInBitmapObject* outBmp, void** outAddr,
-                                  TriglavPlugInInt* outRow, TriglavPlugInInt* outPix) {
-    if (!outBmp || !outAddr || !outRow || !outPix) return false;
-    *outBmp = nullptr; *outAddr = nullptr; *outRow = 0; *outPix = 0;
-    if (!bs || !bs->createProc || !bs->getAddressProc || !bs->getRowBytesProc ||
-        !bs->getPixelBytesProc || !bs->releaseProc || !os || !os->getBitmapProc) return false;
-
-    TriglavPlugInBitmapObject bmp = nullptr;
-    if (bs->createProc(&bmp, w, h, depth, kTriglavPlugInBitmapScanlineHorizontalLeftTop) != kTriglavPlugInAPIResultSuccess || !bmp)
-        return false;
-
-    TriglavPlugInPoint bp = { 0, 0 };
-    TriglavPlugInPoint op = { rect.l, rect.t };
-    if (os->getBitmapProc(bmp, &bp, obj, &op, w, h, kTriglavPlugInOffscreenCopyModeNormal) != kTriglavPlugInAPIResultSuccess) {
-        bs->releaseProc(bmp);
-        return false;
-    }
-
-    void* addr = nullptr;
-    TriglavPlugInInt rowBytes = 0, pixelBytes = 0;
-    if (bs->getAddressProc(&addr, bmp, &bp) != kTriglavPlugInAPIResultSuccess || !addr) {
-        bs->releaseProc(bmp);
-        return false;
-    }
-    bs->getRowBytesProc(&rowBytes, bmp);
-    bs->getPixelBytesProc(&pixelBytes, bmp);
-    if (rowBytes <= 0 || pixelBytes <= 0) {
-        bs->releaseProc(bmp);
-        return false;
-    }
-    *outBmp = bmp; *outAddr = addr; *outRow = rowBytes; *outPix = pixelBytes;
-    return true;
-}
-
 // 执行
 // -----------------------------------------------------------------------------
 
-static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugInInt* result) {
+static void RunFilterOnce(PluginState* st, TriglavPlugInServer* server, TriglavPlugInInt* result,
+                          bool callStart, bool* restartRequested) {
     *result = kTriglavPlugInCallResultFailed;
+    if (restartRequested) *restartRequested = false;
 
     TriglavPlugInHostObject host = server->hostObject;
     TriglavPlugInFilterRunRecord* frr = server->recordSuite.filterRunRecord;
@@ -254,18 +256,24 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
         return;
     }
 
-    if (frr->processProc) {
+    if (callStart && frr->processProc) {
         TriglavPlugInInt state = kTriglavPlugInFilterRunProcessResultContinue;
+        st->activeProcessState = kTriglavPlugInFilterRunProcessStateStart;
         frr->processProc(&state, host, kTriglavPlugInFilterRunProcessStateStart);
+        st->activeProcessState = 0;
         if (state == kTriglavPlugInFilterRunProcessResultExit ||
             state == kTriglavPlugInFilterRunProcessResultRestart) {
+            if (state == kTriglavPlugInFilterRunProcessResultRestart && restartRequested)
+                *restartRequested = true;
             *result = kTriglavPlugInCallResultSuccess;
             return;
         }
     }
+    st->hasLiveParams = true;
 
     GradeParams params;
-    ReadParams(server, params);
+    int got = 0;
+    ReadParams(server, params, &got);
     auto t0 = std::chrono::steady_clock::now();
 
     TriglavPlugInOffscreenObject src = nullptr;
@@ -343,54 +351,68 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
         hasSelection = true;
     }
 
-    // 1) 源 -> 连续 RGBA 缓冲（整幅 bitmap 拷贝）
+    // 1) 源 -> 连续 RGBA 缓冲
+    // 走分块直读：CSP 6 上 getBitmapProc/setBitmapProc 单次就要 2.5s 以上，
+    // 而 Ben3Cutout 验证过的路径是 getBlockImageProc 直接拿图层像素指针。
     const size_t W = (size_t)w, H = (size_t)h;
     std::vector<uint8_t> buf(W * H * 4, 255);
 
-    TriglavPlugInBitmapService* bs = server->serviceSuite.bitmapService;
-    TriglavPlugInBitmapObject srcBmp = nullptr;
-    void* sbAddr = nullptr;
-    TriglavPlugInInt sbRow = 0, sbPix = 0;
-    if (!CopyOffscreenToBitmap(bs, os, src, rect, (int)W, (int)H, 32, &srcBmp, &sbAddr, &sbRow, &sbPix)) {
-        Fail(st, L"读取源图层失败");
+    auto tRead0 = std::chrono::steady_clock::now();
+    std::vector<RectI> srcBlocks;
+    if (!os->getBlockImageProc || !CollectBlocks(src, os, rect, srcBlocks)) {
+        Fail(st, L"读取源图层分块失败（图层可能为空）");
         return;
     }
 
-    if ((int)(std::max)({ (int)cr, (int)cg, (int)cb }) >= (int)sbPix) {
-        bs->releaseProc(srcBmp);
-        Fail(st, L"通道数与像素大小不匹配");
-        return;
-    }
-
-    for (int y = 0; y < (int)H; y++) {
-        const uint8_t* row = (const uint8_t*)sbAddr + (size_t)y * (size_t)sbRow;
-        uint8_t* drow = buf.data() + (size_t)y * W * 4;
-        for (int x = 0; x < (int)W; x++) {
-            const uint8_t* px = row + (size_t)x * (size_t)sbPix;
-            if (gray) {
-                drow[x * 4] = drow[x * 4 + 1] = drow[x * 4 + 2] = px[cr];
-            } else {
-                drow[x * 4] = px[cr];
-                drow[x * 4 + 1] = px[cg];
-                drow[x * 4 + 2] = px[cb];
+    for (const RectI& blk : srcBlocks) {
+        TriglavPlugInPoint pos = { blk.l, blk.t };
+        void* addr = nullptr;
+        TriglavPlugInInt rowBytes = 0, pixelBytes = 0;
+        TriglavPlugInRect imgRect = {};
+        if (os->getBlockImageProc(&addr, &rowBytes, &pixelBytes, &imgRect, src, &pos) != kTriglavPlugInAPIResultSuccess || !addr) continue;
+        if (rowBytes <= 0 || pixelBytes <= 0) continue;
+        if ((int)(std::max)({ (int)cr, (int)cg, (int)cb }) >= (int)pixelBytes) continue;
+        RectI ir = Intersect(FromSdk(imgRect), blk);
+        if (Empty(ir)) continue;
+        if ((long long)(ir.r - 1 - blk.l) * pixelBytes + (int)(std::max)({ (int)cr, (int)cg, (int)cb }) >= (long long)rowBytes) continue;
+        for (int y = ir.t; y < ir.b; y++) {
+            const uint8_t* row = (const uint8_t*)addr + (size_t)(y - blk.t) * (size_t)rowBytes;
+            uint8_t* drow = buf.data() + ((size_t)(y - rect.t) * W + (size_t)(ir.l - rect.l)) * 4;
+            for (int x = ir.l; x < ir.r; x++) {
+                const uint8_t* px = row + (size_t)(x - blk.l) * (size_t)pixelBytes;
+                uint8_t* dp = drow + (size_t)(x - ir.l) * 4;
+                if (gray) {
+                    dp[0] = dp[1] = dp[2] = px[cr];
+                } else {
+                    dp[0] = px[cr];
+                    dp[1] = px[cg];
+                    dp[2] = px[cb];
+                }
             }
         }
     }
-    bs->releaseProc(srcBmp);
+    double msRead = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tRead0).count();
 
     // 2) 调色
     std::string err;
+    auto tCore0 = std::chrono::steady_clock::now();
     if (!GradeRgba8(buf.data(), (int)w, (int)h, (int)W * 4, params, &err)) {
         Fail(st, L"调色计算失败");
         LogLine("grade failed: %s", err.c_str());
         return;
     }
 
+    double msCore = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tCore0).count();
+
     if (frr->processProc) {
         TriglavPlugInInt pr = kTriglavPlugInFilterRunProcessResultContinue;
+        st->activeProcessState = kTriglavPlugInFilterRunProcessStateContinue;
         frr->processProc(&pr, host, kTriglavPlugInFilterRunProcessStateContinue);
+        st->activeProcessState = 0;
         if (pr == kTriglavPlugInFilterRunProcessResultExit ||
             pr == kTriglavPlugInFilterRunProcessResultRestart) {
+            if (pr == kTriglavPlugInFilterRunProcessResultRestart && restartRequested)
+                *restartRequested = true;
             *result = kTriglavPlugInCallResultSuccess;
             return;
         }
@@ -401,7 +423,16 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
     if (Empty(writeRect)) {
         if (frr->processProc) {
             TriglavPlugInInt pe = kTriglavPlugInFilterRunProcessResultContinue;
+            st->activeProcessState = kTriglavPlugInFilterRunProcessStateEnd;
             frr->processProc(&pe, host, kTriglavPlugInFilterRunProcessStateEnd);
+            st->activeProcessState = 0;
+            if (pe == kTriglavPlugInFilterRunProcessResultExit ||
+                pe == kTriglavPlugInFilterRunProcessResultRestart) {
+                if (pe == kTriglavPlugInFilterRunProcessResultRestart && restartRequested)
+                    *restartRequested = true;
+                *result = kTriglavPlugInCallResultSuccess;
+                return;
+            }
         }
         *result = kTriglavPlugInCallResultSuccess;
         return;
@@ -415,113 +446,147 @@ static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugI
     }
     if (gray) { dcr = dcg = dcb = 0; }
 
-    // 目标整幅 bitmap
-    TriglavPlugInBitmapObject dstBmp = nullptr;
-    void* dbAddr = nullptr;
-    TriglavPlugInInt dbRow = 0, dbPix = 0;
-    if (!CopyOffscreenToBitmap(bs, os, dst, rect, (int)W, (int)H, 32, &dstBmp, &dbAddr, &dbRow, &dbPix)) {
-        Fail(st, L"读取目标图层失败");
+    // 3) 写回：直接写目标图层分块
+    auto tWrite0 = std::chrono::steady_clock::now();
+    if (hasSelection && !os->getBlockSelectAreaProc) {
+        Fail(st, L"选区蒙版接口不可用");
         return;
     }
-    if ((int)(std::max)({ (int)dcr, (int)dcg, (int)dcb }) >= (int)dbPix) {
-        bs->releaseProc(dstBmp);
-        Fail(st, L"目标通道数与像素大小不匹配");
+    std::vector<RectI> dstBlocks;
+    if (!os->getBlockImageProc || !CollectBlocks(dst, os, writeRect, dstBlocks)) {
+        Fail(st, L"读取目标图层分块失败（图层可能为空）");
         return;
     }
 
-    // 选区蒙版（8bit）
-    TriglavPlugInBitmapObject selBmp = nullptr;
-    void* slAddr = nullptr;
-    TriglavPlugInInt slRow = 0, slPix = 0;
-    bool selMaskOk = false;
-    if (hasSelection && selObj) {
-        selMaskOk = CopyOffscreenToBitmap(bs, os, selObj, rect, (int)W, (int)H, 8, &selBmp, &slAddr, &slRow, &slPix);
-        if (!selMaskOk) {
-            bs->releaseProc(dstBmp);
-            Fail(st, L"读取选区蒙版失败");
-            return;
-        }
-    }
-
-    const int rows = writeRect.b - writeRect.t;
-    if (frr->setProgressTotalProc) frr->setProgressTotalProc(host, (TriglavPlugInInt)((rows + 63) / 64));
+    if (frr->setProgressTotalProc) frr->setProgressTotalProc(host, (TriglavPlugInInt)dstBlocks.size());
     int done = 0;
     bool cancelled = false;
 
-    for (int y = writeRect.t; y < writeRect.b; y++) {
-        if (((y - writeRect.t) & 63) == 0 && frr->processProc) {
+    for (const RectI& blk : dstBlocks) {
+        if (frr->processProc) {
             TriglavPlugInInt pr = kTriglavPlugInFilterRunProcessResultContinue;
+            st->activeProcessState = kTriglavPlugInFilterRunProcessStateContinue;
             frr->processProc(&pr, host, kTriglavPlugInFilterRunProcessStateContinue);
+            st->activeProcessState = 0;
             if (pr == kTriglavPlugInFilterRunProcessResultExit ||
                 pr == kTriglavPlugInFilterRunProcessResultRestart) {
                 cancelled = true;
+                if (pr == kTriglavPlugInFilterRunProcessResultRestart && restartRequested)
+                    *restartRequested = true;
                 break;
             }
         }
 
-        uint8_t* drow = (uint8_t*)dbAddr + (size_t)(y - rect.t) * (size_t)dbRow;
-        const uint8_t* brow = buf.data() + ((size_t)(y - rect.t) * W + (size_t)(writeRect.l - rect.l)) * 4;
-        const uint8_t* srow = selMaskOk ? ((const uint8_t*)slAddr + (size_t)(y - rect.t) * (size_t)slRow) : nullptr;
+        TriglavPlugInPoint pos = { blk.l, blk.t };
+        void* addr = nullptr;
+        TriglavPlugInInt rowBytes = 0, pixelBytes = 0;
+        TriglavPlugInRect imgRect = {};
+        if (os->getBlockImageProc(&addr, &rowBytes, &pixelBytes, &imgRect, dst, &pos) != kTriglavPlugInAPIResultSuccess || !addr) continue;
+        if (rowBytes <= 0 || pixelBytes <= 0) continue;
+        if ((int)(std::max)({ (int)dcr, (int)dcg, (int)dcb }) >= (int)pixelBytes) continue;
 
-        for (int x = writeRect.l; x < writeRect.r; x++) {
-            uint8_t* dp = drow + (size_t)(x - rect.l) * (size_t)dbPix;
-            const uint8_t* bp = brow + (size_t)(x - writeRect.l) * 4;
+        RectI ir = Intersect(Intersect(FromSdk(imgRect), blk), writeRect);
+        if (Empty(ir)) continue;
 
-            int s = 255;
-            if (srow) s = srow[(size_t)(x - rect.l) * (size_t)slPix];
-            if (s <= 0) continue;
-            if (s < 255) {
-                dp[dcr] = (uint8_t)(((int)bp[0] * s + (int)dp[dcr] * (255 - s)) / 255);
-                dp[dcg] = (uint8_t)(((int)bp[1] * s + (int)dp[dcg] * (255 - s)) / 255);
-                dp[dcb] = (uint8_t)(((int)bp[2] * s + (int)dp[dcb] * (255 - s)) / 255);
-                continue;
+        void* selAddr = nullptr;
+        TriglavPlugInInt selRow = 0, selPix = 0;
+        TriglavPlugInRect selBlockRect = {};
+        if (hasSelection && selObj && os->getBlockSelectAreaProc) {
+            os->getBlockSelectAreaProc(&selAddr, &selRow, &selPix, &selBlockRect, selObj, &pos);
+        }
+
+        for (int y = ir.t; y < ir.b; y++) {
+            uint8_t* row = (uint8_t*)addr + (size_t)(y - blk.t) * (size_t)rowBytes;
+            const uint8_t* brow = buf.data() + ((size_t)(y - rect.t) * W + (size_t)(ir.l - rect.l)) * 4;
+            const uint8_t* srow = selAddr ? ((const uint8_t*)selAddr + (size_t)(y - blk.t) * (size_t)selRow) : nullptr;
+
+            for (int x = ir.l; x < ir.r; x++) {
+                uint8_t* dp = row + (size_t)(x - blk.l) * (size_t)pixelBytes;
+                const uint8_t* bp = brow + (size_t)(x - ir.l) * 4;
+
+                int s = 255;
+                if (hasSelection) {
+                    if (!srow) continue;
+                    s = srow[(size_t)(x - blk.l) * (size_t)selPix];
+                }
+                if (s <= 0) continue;
+                if (s < 255) {
+                    dp[dcr] = (uint8_t)(((int)bp[0] * s + (int)dp[dcr] * (255 - s)) / 255);
+                    dp[dcg] = (uint8_t)(((int)bp[1] * s + (int)dp[dcg] * (255 - s)) / 255);
+                    dp[dcb] = (uint8_t)(((int)bp[2] * s + (int)dp[dcb] * (255 - s)) / 255);
+                    continue;
+                }
+                dp[dcr] = bp[0];
+                dp[dcg] = bp[1];
+                dp[dcb] = bp[2];
             }
-            dp[dcr] = bp[0];
-            dp[dcg] = bp[1];
-            dp[dcb] = bp[2];
         }
 
-        if (((y - writeRect.t) & 63) == 63) {
-            done++;
-            if (frr->setProgressDoneProc) frr->setProgressDoneProc(host, (TriglavPlugInInt)done);
-        }
-    }
-
-    if (selBmp) bs->releaseProc(selBmp);
-
-    if (cancelled) {
-        bs->releaseProc(dstBmp);
-    } else {
-        TriglavPlugInPoint bp = { 0, 0 };
-        TriglavPlugInPoint op = { rect.l, rect.t };
-        os->setBitmapProc(dst, &op, dstBmp, &bp, (int)W, (int)H, kTriglavPlugInOffscreenCopyModeNormal);
-        bs->releaseProc(dstBmp);
         if (frr->updateDestinationOffscreenRectProc) {
-            TriglavPlugInRect ur = ToSdk(writeRect);
+            TriglavPlugInRect ur = ToSdk(ir);
             frr->updateDestinationOffscreenRectProc(host, &ur);
         }
+        done++;
+        if (frr->setProgressDoneProc) frr->setProgressDoneProc(host, (TriglavPlugInInt)done);
     }
+    double msWrite = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tWrite0).count();
 
     // 宿主让 Exit/Restart 时不能发 End：End 表示「这次运行正常结束」，
     // 发出去会让 CSP 把预览运行当成完成，取消预览/改参数就会直接把对话框关掉。
     if (cancelled) {
         *result = kTriglavPlugInCallResultSuccess;
+        if (restartRequested && *restartRequested) return;
         LogLine("run cancelled by host after %d blocks", done);
         return;
     }
 
     if (frr->processProc) {
         TriglavPlugInInt pe = kTriglavPlugInFilterRunProcessResultContinue;
+        st->activeProcessState = kTriglavPlugInFilterRunProcessStateEnd;
         frr->processProc(&pe, host, kTriglavPlugInFilterRunProcessStateEnd);
+        st->activeProcessState = 0;
+        if (pe == kTriglavPlugInFilterRunProcessResultExit ||
+            pe == kTriglavPlugInFilterRunProcessResultRestart) {
+            if (pe == kTriglavPlugInFilterRunProcessResultRestart && restartRequested)
+                *restartRequested = true;
+            *result = kTriglavPlugInCallResultSuccess;
+            return;
+        }
     }
 
     *result = kTriglavPlugInCallResultSuccess;
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    LogLine("v0.3 run %dx%d %.0fms prof=%d t=%.1f/%.1f exp=%.2f con=%.0f hi=%.0f sh=%.0f wh=%.0f bl=%.0f tex=%.0f cla=%.0f deh=%.0f vib=%.0f sat=%.0f sel=%d",
-            (int)w, (int)h, ms, params.profile, params.temp, params.tint, params.exposure,
+    LogLine("v0.4.3 run %dx%d %.0fms (read=%.0f core=%.0f write=%.0f) got=%d prof=%d t=%.1f/%.1f exp=%.2f con=%.0f hi=%.0f sh=%.0f wh=%.0f bl=%.0f tex=%.0f cla=%.0f deh=%.0f vib=%.0f sat=%.0f sel=%d",
+            (int)w, (int)h, ms, msRead, msCore, msWrite, got,
+            params.profile, params.temp, params.tint, params.exposure,
             params.contrast, params.highlights, params.shadows, params.whites, params.blacks,
             params.texture, params.clarity, params.dehaze, params.vibrance, params.saturation,
             hasSelection ? 1 : 0);
+}
+
+static void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugInInt* result) {
+    if (!st) {
+        *result = kTriglavPlugInCallResultFailed;
+        return;
+    }
+    if (st->inRun) {
+        *result = kTriglavPlugInCallResultSuccess;
+        return;
+    }
+    struct RunGuard {
+        PluginState* state;
+        explicit RunGuard(PluginState* value) : state(value) { state->inRun = true; }
+        ~RunGuard() { state->inRun = false; state->activeProcessState = 0; }
+    } guard(st);
+
+    bool callStart = true;
+    for (;;) {
+        st->modifyIssuedThisPass = false;
+        bool restartRequested = false;
+        RunFilterOnce(st, server, result, callStart, &restartRequested);
+        callStart = false;
+        if (!restartRequested) return;
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -576,11 +641,22 @@ static void ModuleInitialize(TriglavPlugInInt* result, TriglavPlugInPtr* data, T
 }
 
 static void TRIGLAV_PLUGIN_CALLBACK PropertyCallBack(TriglavPlugInInt* result,
-                                                     TriglavPlugInPropertyObject,
-                                                     const TriglavPlugInInt,
-                                                     const TriglavPlugInInt,
-                                                     TriglavPlugInPtr) {
+                                                     TriglavPlugInPropertyObject prop,
+                                                     const TriglavPlugInInt itemKey,
+                                                     const TriglavPlugInInt notify,
+                                                     TriglavPlugInPtr data) {
     if (result) *result = kTriglavPlugInPropertyCallBackResultNoModify;
+    (void)prop;
+    PluginState* st = (PluginState*)data;
+    if (itemKey != kPropExposure && itemKey != kPropContrast &&
+        itemKey != kPropTemp && itemKey != kPropTint &&
+        (itemKey < kPropProfile || itemKey > kPropSaturation)) return;
+    if (notify != kTriglavPlugInPropertyCallBackNotifyValueChanged || !st || !st->hasLiveParams ||
+        st->activeProcessState == kTriglavPlugInFilterRunProcessStateStart) return;
+    if (!st->inRun || !st->modifyIssuedThisPass) {
+        *result = kTriglavPlugInPropertyCallBackResultModify;
+        if (st->inRun) st->modifyIssuedThisPass = true;
+    }
 }
 
 struct PropDef {
@@ -636,6 +712,8 @@ static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* serv
 
     fir->setFilterCategoryNameProc(server->hostObject, category, 'l');
     fir->setFilterNameProc(server->hostObject, name, 0);
+    // 预览保持开启：0.3 时对话框能正常打开、有 run 记录，说明崩的不是预览；
+    // 0.4 打开面板即崩，是新增的 PushButton 项缺 min/max 让宿主布局崩掉（0.4.1 已移除该项）。
     if (fir->setCanPreviewProc) fir->setCanPreviewProc(server->hostObject, kTriglavPlugInBoolTrue);
 
     TriglavPlugInInt kinds[2] = {
@@ -646,6 +724,7 @@ static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* serv
 
     TriglavPlugInPropertyObject prop = nullptr;
     bool ok = false;
+    PluginState* st = g_state;
     if (ps->createProc(&prop) == kTriglavPlugInAPIResultSuccess && prop) {
         ok = true;
 
@@ -701,10 +780,7 @@ static void FilterInitialize(TriglavPlugInInt* result, TriglavPlugInServer* serv
             if (ps->setDecimalValueProc) ps->setDecimalValueProc(prop, d.key, d.def);
             ss->releaseProc(cap);
         }
-
-        // 不调用 setItemStoreValueProc：让 CSP 每次打开滤镜都从默认值（全 0）开始，
-        // 而不是记住上一次的参数。
-
+        // 不调用 setItemStoreValueProc。参数在 RunFilter 的 Start 之后从当前 property 读取。
 
         if (ok && g_state && g_state->hostVersion >= 2 && fir->setPropertyProc && fir->setPropertyCallBackProc) {
             fir->setPropertyProc(server->hostObject, prop);
