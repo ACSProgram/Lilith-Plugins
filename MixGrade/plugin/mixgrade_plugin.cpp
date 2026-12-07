@@ -3,18 +3,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cstring>
-#include <exception>
-#include <limits>
 #include <new>
 #include <string>
-#include <vector>
 
 #include "TriglavPlugInSDK/TriglavPlugInSDK.h"
 #include "lilith_entry.h"
+#include "lilith_host.h"
 #include "lilith_io.h"
 #include "lilith_props.h"
 #include "mixgrade_core.h"
@@ -66,41 +62,6 @@ enum {
     kStrColorBlue = 205,
     kStrColorMagenta = 206
 };
-
-// -----------------------------------------------------------------------------
-// 几何与分块
-// -----------------------------------------------------------------------------
-
-struct RectI { int l, t, r, b; };
-
-bool Empty(const RectI& r) { return r.r <= r.l || r.b <= r.t; }
-RectI FromSdk(const TriglavPlugInRect& r) { return { (int)r.left, (int)r.top, (int)r.right, (int)r.bottom }; }
-TriglavPlugInRect ToSdk(const RectI& r) {
-    TriglavPlugInRect o{};
-    o.left = r.l; o.top = r.t; o.right = r.r; o.bottom = r.b;
-    return o;
-}
-RectI Intersect(const RectI& a, const RectI& b) {
-    return { (std::max)(a.l, b.l), (std::max)(a.t, b.t), (std::min)(a.r, b.r), (std::min)(a.b, b.b) };
-}
-
-bool CollectBlocks(TriglavPlugInOffscreenObject obj, TriglavPlugInOffscreenService* os,
-                   const RectI& bounds, std::vector<RectI>& out) {
-    out.clear();
-    if (!obj || !os || !os->getBlockRectCountProc || !os->getBlockRectProc || Empty(bounds)) return false;
-    TriglavPlugInRect b = ToSdk(bounds);
-    TriglavPlugInInt count = 0;
-    if (os->getBlockRectCountProc(&count, obj, &b) != kTriglavPlugInAPIResultSuccess) return false;
-    if (count <= 0 || count > 4000000) return false;
-    out.reserve((size_t)count);
-    for (TriglavPlugInInt i = 0; i < count; i++) {
-        TriglavPlugInRect br = {};
-        if (os->getBlockRectProc(&br, i, obj, &b) != kTriglavPlugInAPIResultSuccess) return false;
-        RectI r = Intersect(FromSdk(br), bounds);
-        if (!Empty(r)) out.push_back(r);
-    }
-    return !out.empty();
-}
 
 // -----------------------------------------------------------------------------
 // 参数读写
@@ -197,38 +158,45 @@ void ReadParams(TriglavPlugInServer* server, PluginState* st, int* gotOut) {
 // 执行
 // -----------------------------------------------------------------------------
 
-void RunFilterOnce(PluginState* st, TriglavPlugInServer* server, TriglavPlugInInt* result,
-                   bool callStart, bool* restartRequested) {
+struct MixApplyCtx {
+    const MixerParams* params = nullptr;
+    int calls = 0;
+};
+
+bool ApplyMixBlock(void* data, uint8_t* rgba, int width, int height, int stride, int originX,
+                   int originY, std::wstring* err) {
+    MixApplyCtx* ctx = (MixApplyCtx*)data;
+    std::string coreErr;
+    if (!MixerApplyRgba8(rgba, width, height, stride, *ctx->params, &coreErr, originX, originY)) {
+        *err = L"混色器计算失败";
+        lilith::LogLine("block mix failed: %s", coreErr.c_str());
+        return false;
+    }
+    ctx->calls++;
+    return true;
+}
+
+struct RunCtx {
+    PluginState* state = nullptr;
+    TriglavPlugInServer* server = nullptr;
+    TriglavPlugInInt* result = nullptr;
+};
+
+lilith::PassOutcome RunOnce(RunCtx& c, bool callStart) {
+    PluginState* st = c.state;
+    TriglavPlugInServer* server = c.server;
+    TriglavPlugInInt* result = c.result;
     *result = kTriglavPlugInCallResultFailed;
-    if (restartRequested) *restartRequested = false;
 
-    TriglavPlugInHostObject host = server->hostObject;
-    TriglavPlugInFilterRunRecord* frr = server->recordSuite.filterRunRecord;
-    TriglavPlugInOffscreenService* os = server->serviceSuite.offscreenService;
-    if (!st || !frr || !os || !frr->getSourceOffscreenProc || !frr->getDestinationOffscreenProc) {
-        lilith::Fail(result, L"宿主滤镜接口不完整");
-        return;
-    }
-
-    TriglavPlugInBool maskSelected = kTriglavPlugInBoolFalse;
-    if (frr->isLayerMaskSelectedProc) frr->isLayerMaskSelectedProc(&maskSelected, host);
-    if (maskSelected) {
+    if (lilith::IsLayerMaskSelected(server)) {
         lilith::Fail(result, L"当前选中的是图层蒙版，请选中图像图层");
-        return;
+        return lilith::PassOutcome::Failed;
     }
 
-    if (callStart && frr->processProc) {
-        TriglavPlugInInt state = kTriglavPlugInFilterRunProcessResultContinue;
-        st->panel.activeProcessState = kTriglavPlugInFilterRunProcessStateStart;
-        frr->processProc(&state, host, kTriglavPlugInFilterRunProcessStateStart);
-        st->panel.activeProcessState = 0;
-        if (state == kTriglavPlugInFilterRunProcessResultExit ||
-            state == kTriglavPlugInFilterRunProcessResultRestart) {
-            if (state == kTriglavPlugInFilterRunProcessResultRestart && restartRequested)
-                *restartRequested = true;
-            *result = kTriglavPlugInCallResultSuccess;
-            return;
-        }
+    lilith::PassOutcome outcome = lilith::PassOutcome::Completed;
+    if (!lilith::BeginRun(server, st->panel, callStart, &outcome)) {
+        *result = kTriglavPlugInCallResultSuccess;
+        return outcome;
     }
     st->panel.hasLiveParams = true;
 
@@ -241,307 +209,35 @@ void RunFilterOnce(PluginState* st, TriglavPlugInServer* server, TriglavPlugInIn
     // 不因 neutral 跳过像素处理：复位后必须把源像素重新写回目标，
     // 否则预览会停留在上一轮的调整结果。neutral 时核心是恒等，成本只是拷贝。
 
-    TriglavPlugInOffscreenObject src = nullptr;
-    TriglavPlugInOffscreenObject dst = nullptr;
-    if (frr->getSourceOffscreenProc(&src, host) != kTriglavPlugInAPIResultSuccess || !src ||
-        frr->getDestinationOffscreenProc(&dst, host) != kTriglavPlugInAPIResultSuccess || !dst) {
-        lilith::Fail(result, L"读取图层失败");
-        return;
+    lilith::LayerPair layer;
+    std::wstring layerErr;
+    if (!lilith::ResolveLayerPair(server, &layer, &layerErr)) {
+        lilith::Fail(result, layerErr.c_str());
+        return lilith::PassOutcome::Failed;
     }
 
-    TriglavPlugInInt w = 0, h = 0;
-    if (!os->getWidthProc || !os->getHeightProc ||
-        os->getWidthProc(&w, src) != kTriglavPlugInAPIResultSuccess ||
-        os->getHeightProc(&h, src) != kTriglavPlugInAPIResultSuccess || w <= 0 || h <= 0) {
-        lilith::Fail(result, L"图层尺寸读取失败");
-        return;
+    MixApplyCtx applyCtx;
+    applyCtx.params = &params;
+    lilith::BlockPassOptions options;
+    outcome = lilith::RunBlockPass(server, st->panel, layer, options, &ApplyMixBlock, &applyCtx,
+                                   &layerErr);
+    if (outcome == lilith::PassOutcome::Failed) {
+        lilith::Fail(result, layerErr.empty() ? L"混色器计算失败" : layerErr.c_str());
+        return outcome;
     }
-
-    TriglavPlugInRect rc = {};
-    RectI rect = { 0, 0, (int)w, (int)h };
-    if (os->getRectProc && os->getRectProc(&rc, src) == kTriglavPlugInAPIResultSuccess) {
-        RectI r = FromSdk(rc);
-        if (!Empty(r) && (r.r - r.l) == (int)w && (r.b - r.t) == (int)h) rect = r;
-    }
-
-    TriglavPlugInInt order = 0;
-    if (!os->getChannelOrderProc || os->getChannelOrderProc(&order, src) != kTriglavPlugInAPIResultSuccess) {
-        lilith::Fail(result, L"读取通道类型失败");
-        return;
-    }
-    bool gray = false;
-    if (order == kTriglavPlugInOffscreenChannelOrderGrayAlpha) gray = true;
-    else if (order == kTriglavPlugInOffscreenChannelOrderRGBAlpha) gray = false;
-    else {
-        lilith::Fail(result, L"只支持彩色或灰度栅格图层");
-        return;
-    }
-
-    TriglavPlugInInt cr = 0, cg = 1, cb = 2;
-    if (!gray && (!os->getRGBChannelIndexProc ||
-        os->getRGBChannelIndexProc(&cr, &cg, &cb, src) != kTriglavPlugInAPIResultSuccess)) {
-        lilith::Fail(result, L"读取 RGB 通道索引失败");
-        return;
-    }
-    if (gray) { cr = cg = cb = 0; }
-
-    // 选区
-    bool hasSelection = false;
-    RectI selRect = rect;
-    TriglavPlugInBool hasSel = kTriglavPlugInBoolFalse;
-    if (frr->hasSelectAreaOffscreenProc) frr->hasSelectAreaOffscreenProc(&hasSel, host);
-    TriglavPlugInOffscreenObject selObj = nullptr;
-    if (hasSel) {
-        if (!frr->getSelectAreaOffscreenProc || !frr->getSelectAreaRectProc ||
-            frr->getSelectAreaOffscreenProc(&selObj, host) != kTriglavPlugInAPIResultSuccess || !selObj) {
-            lilith::Fail(result, L"读取选区失败");
-            return;
-        }
-        TriglavPlugInRect sr = {};
-        if (frr->getSelectAreaRectProc(&sr, host) != kTriglavPlugInAPIResultSuccess) {
-            lilith::Fail(result, L"读取选区范围失败");
-            return;
-        }
-        RectI rr = Intersect(FromSdk(sr), rect);
-        if (Empty(rr)) {
-            lilith::Fail(result, L"选区为空");
-            return;
-        }
-        selRect = rr;
-        hasSelection = true;
-    }
-
-    const RectI writeRect = hasSelection ? Intersect(rect, selRect) : rect;
-    std::vector<RectI> dstBlocks;
-    if (!Empty(writeRect) && !CollectBlocks(dst, os, writeRect, dstBlocks)) {
-        lilith::Fail(result, L"读取目标图层分块失败（图层可能为空）");
-        return;
-    }
-    if (Empty(writeRect) || dstBlocks.empty()) {
-        lilith::Fail(result, L"没有可写入的区域");
-        return;
-    }
-
-    TriglavPlugInInt dcr = cr, dcg = cg, dcb = cb;
-    if (!gray && (!os->getRGBChannelIndexProc ||
-        os->getRGBChannelIndexProc(&dcr, &dcg, &dcb, dst) != kTriglavPlugInAPIResultSuccess)) {
-        lilith::Fail(result, L"读取目标通道索引失败");
-        return;
-    }
-    if (gray) { dcr = dcg = dcb = 0; }
-    if (hasSelection && !os->getBlockSelectAreaProc) {
-        lilith::Fail(result, L"选区蒙版接口不可用");
-        return;
-    }
-
-    if (frr->setProgressTotalProc)
-        frr->setProgressTotalProc(host, (TriglavPlugInInt)(std::max)(1, (int)dstBlocks.size()));
-
-    std::vector<uint8_t> chunk;
-    int done = 0;
-
-    for (const RectI& blk : dstBlocks) {
-        if (frr->processProc) {
-            TriglavPlugInInt processResult = kTriglavPlugInFilterRunProcessResultContinue;
-            st->panel.activeProcessState = kTriglavPlugInFilterRunProcessStateContinue;
-            frr->processProc(&processResult, host, kTriglavPlugInFilterRunProcessStateContinue);
-            st->panel.activeProcessState = 0;
-            if (processResult == kTriglavPlugInFilterRunProcessResultExit ||
-                processResult == kTriglavPlugInFilterRunProcessResultRestart) {
-                if (processResult == kTriglavPlugInFilterRunProcessResultRestart && restartRequested)
-                    *restartRequested = true;
-                *result = kTriglavPlugInCallResultSuccess;
-                return;
-            }
-        }
-
-        TriglavPlugInPoint pos = { blk.l, blk.t };
-        void* srcAddr = nullptr;
-        TriglavPlugInInt srcRowBytes = 0, srcPixelBytes = 0;
-        TriglavPlugInRect srcSdkRect = {};
-        if (os->getBlockImageProc(&srcAddr, &srcRowBytes, &srcPixelBytes, &srcSdkRect, src, &pos) != kTriglavPlugInAPIResultSuccess ||
-            !srcAddr || srcRowBytes <= 0 || srcPixelBytes <= 0) {
-            lilith::Fail(result, L"读取源图层分块失败");
-            return;
-        }
-
-        void* dstAddr = nullptr;
-        TriglavPlugInInt dstRowBytes = 0, dstPixelBytes = 0;
-        TriglavPlugInRect dstSdkRect = {};
-        if (os->getBlockImageProc(&dstAddr, &dstRowBytes, &dstPixelBytes, &dstSdkRect, dst, &pos) != kTriglavPlugInAPIResultSuccess ||
-            !dstAddr || dstRowBytes <= 0 || dstPixelBytes <= 0) {
-            lilith::Fail(result, L"读取目标图层分块失败");
-            return;
-        }
-
-        RectI ir = Intersect(Intersect(Intersect(blk, writeRect), FromSdk(srcSdkRect)), FromSdk(dstSdkRect));
-        if (Empty(ir)) {
-            lilith::Fail(result, L"源图层与目标图层分块范围不匹配");
-            return;
-        }
-        if ((int)(std::max)({ (int)cr, (int)cg, (int)cb }) >= srcPixelBytes ||
-            (int)(std::max)({ (int)dcr, (int)dcg, (int)dcb }) >= dstPixelBytes ||
-            (long long)(ir.r - blk.l) * srcPixelBytes > srcRowBytes ||
-            (long long)(ir.r - blk.l) * dstPixelBytes > dstRowBytes) {
-            lilith::Fail(result, L"图层分块像素布局无效");
-            return;
-        }
-
-        // 无选区且源/目标都是 RGBA 直排时，直接把源块整段拷进目标块就地处理，
-        // 省掉一次 gather/scatter。选区、灰度、通道重排仍走下面的中间缓冲路径。
-        const bool directRgba = !hasSelection && srcPixelBytes == 4 && dstPixelBytes == 4 &&
-            cr == 0 && cg == 1 && cb == 2 && dcr == 0 && dcg == 1 && dcb == 2;
-        if (directRgba) {
-            const size_t copyBytes = (size_t)(ir.r - ir.l) * 4u;
-            for (int y = ir.t; y < ir.b; y++) {
-                const uint8_t* sourceRow = (const uint8_t*)srcAddr + (size_t)(y - blk.t) * (size_t)srcRowBytes;
-                uint8_t* destinationRow = (uint8_t*)dstAddr + (size_t)(y - blk.t) * (size_t)dstRowBytes;
-                memcpy(destinationRow + (size_t)(ir.l - blk.l) * 4u,
-                       sourceRow + (size_t)(ir.l - blk.l) * 4u, copyBytes);
-            }
-
-            uint8_t* destinationPixels = (uint8_t*)dstAddr +
-                (size_t)(ir.t - blk.t) * (size_t)dstRowBytes + (size_t)(ir.l - blk.l) * 4u;
-            std::string err;
-            if (!MixerApplyRgba8(destinationPixels, ir.r - ir.l, ir.b - ir.t, (int)dstRowBytes,
-                                 params, &err, ir.l, ir.t)) {
-                lilith::Fail(result, L"混色器计算失败");
-                lilith::LogLine("block mix failed: %s", err.c_str());
-                return;
-            }
-
-            if (frr->updateDestinationOffscreenRectProc) {
-                TriglavPlugInRect updateRect = ToSdk(ir);
-                frr->updateDestinationOffscreenRectProc(host, &updateRect);
-            }
-            done++;
-            if (frr->setProgressDoneProc) frr->setProgressDoneProc(host, (TriglavPlugInInt)done);
-            continue;
-        }
-
-        void* selectionAddr = nullptr;
-        TriglavPlugInInt selectionRowBytes = 0, selectionPixelBytes = 0;
-        TriglavPlugInRect selectionSdkRect = {};
-        if (hasSelection && os->getBlockSelectAreaProc &&
-            os->getBlockSelectAreaProc(&selectionAddr, &selectionRowBytes, &selectionPixelBytes,
-                                       &selectionSdkRect, selObj, &pos) == kTriglavPlugInAPIResultSuccess &&
-            (!selectionAddr || selectionRowBytes <= 0 || selectionPixelBytes <= 0)) {
-            selectionAddr = nullptr;
-        }
-        RectI selectionRect = selectionAddr ? FromSdk(selectionSdkRect) : RectI{ 0, 0, 0, 0 };
-        if (selectionAddr && (Empty(selectionRect) ||
-            (long long)(std::min)(ir.r, selectionRect.r) - blk.l >
-                                 selectionRowBytes / selectionPixelBytes)) {
-            selectionAddr = nullptr;
-            selectionRect = { 0, 0, 0, 0 };
-        }
-
-        const int chunkWidth = ir.r - ir.l;
-        const int chunkHeight = ir.b - ir.t;
-        const size_t rowSize = (size_t)chunkWidth * 4u;
-        if ((size_t)chunkHeight > (std::numeric_limits<size_t>::max)() / rowSize) {
-            lilith::Fail(result, L"图层分块缓冲区尺寸溢出");
-            return;
-        }
-        try {
-            chunk.resize(rowSize * (size_t)chunkHeight);
-        } catch (const std::exception&) {
-            lilith::Fail(result, L"图层分块缓冲内存不足");
-            return;
-        }
-
-        for (int y = ir.t; y < ir.b; y++) {
-            const uint8_t* sourceRow = (const uint8_t*)srcAddr + (size_t)(y - blk.t) * (size_t)srcRowBytes;
-            uint8_t* chunkRow = chunk.data() + (size_t)(y - ir.t) * rowSize;
-            for (int x = ir.l; x < ir.r; x++) {
-                const uint8_t* sourcePixel = sourceRow + (size_t)(x - blk.l) * (size_t)srcPixelBytes;
-                uint8_t* chunkPixel = chunkRow + (size_t)(x - ir.l) * 4u;
-                if (gray) {
-                    chunkPixel[0] = chunkPixel[1] = chunkPixel[2] = sourcePixel[cr];
-                } else {
-                    chunkPixel[0] = sourcePixel[cr];
-                    chunkPixel[1] = sourcePixel[cg];
-                    chunkPixel[2] = sourcePixel[cb];
-                }
-                chunkPixel[3] = 255;
-            }
-        }
-
-        std::string err;
-        if (!MixerApplyRgba8(chunk.data(), chunkWidth, chunkHeight, (int)rowSize, params, &err, ir.l, ir.t)) {
-            lilith::Fail(result, L"混色器计算失败");
-            lilith::LogLine("block mix failed: %s", err.c_str());
-            return;
-        }
-
-        for (int y = ir.t; y < ir.b; y++) {
-            uint8_t* destinationRow = (uint8_t*)dstAddr + (size_t)(y - blk.t) * (size_t)dstRowBytes;
-            const uint8_t* chunkRow = chunk.data() + (size_t)(y - ir.t) * rowSize;
-            const uint8_t* selectionRow = selectionAddr && y >= selectionRect.t && y < selectionRect.b
-                ? (const uint8_t*)selectionAddr + (size_t)(y - blk.t) * (size_t)selectionRowBytes : nullptr;
-            for (int x = ir.l; x < ir.r; x++) {
-                uint8_t* destinationPixel = destinationRow + (size_t)(x - blk.l) * (size_t)dstPixelBytes;
-                const uint8_t* outputPixel = chunkRow + (size_t)(x - ir.l) * 4u;
-                if (hasSelection) {
-                    const int mask = selectionRow && x >= selectionRect.l && x < selectionRect.r
-                        ? selectionRow[(size_t)(x - blk.l) * (size_t)selectionPixelBytes] : 0;
-                    if (mask <= 0) continue;
-                    if (mask < 255) {
-                        destinationPixel[dcr] = (uint8_t)(((int)outputPixel[0] * mask + (int)destinationPixel[dcr] * (255 - mask)) / 255);
-                        if (!gray) {
-                            destinationPixel[dcg] = (uint8_t)(((int)outputPixel[1] * mask + (int)destinationPixel[dcg] * (255 - mask)) / 255);
-                            destinationPixel[dcb] = (uint8_t)(((int)outputPixel[2] * mask + (int)destinationPixel[dcb] * (255 - mask)) / 255);
-                        }
-                        continue;
-                    }
-                }
-                destinationPixel[dcr] = outputPixel[0];
-                if (!gray) {
-                    destinationPixel[dcg] = outputPixel[1];
-                    destinationPixel[dcb] = outputPixel[2];
-                }
-            }
-        }
-
-        if (frr->updateDestinationOffscreenRectProc) {
-            TriglavPlugInRect updateRect = ToSdk(ir);
-            frr->updateDestinationOffscreenRectProc(host, &updateRect);
-        }
-        done++;
-        if (frr->setProgressDoneProc) frr->setProgressDoneProc(host, (TriglavPlugInInt)done);
-    }
-
-    if (frr->processProc) {
-        TriglavPlugInInt processResult = kTriglavPlugInFilterRunProcessResultContinue;
-        st->panel.activeProcessState = kTriglavPlugInFilterRunProcessStateContinue;
-        frr->processProc(&processResult, host, kTriglavPlugInFilterRunProcessStateContinue);
-        st->panel.activeProcessState = 0;
-        if (processResult == kTriglavPlugInFilterRunProcessResultExit ||
-            processResult == kTriglavPlugInFilterRunProcessResultRestart) {
-            if (processResult == kTriglavPlugInFilterRunProcessResultRestart && restartRequested)
-                *restartRequested = true;
-            *result = kTriglavPlugInCallResultSuccess;
-            return;
-        }
-
-        st->panel.activeProcessState = kTriglavPlugInFilterRunProcessStateEnd;
-        frr->processProc(&processResult, host, kTriglavPlugInFilterRunProcessStateEnd);
-        st->panel.activeProcessState = 0;
-        if (processResult == kTriglavPlugInFilterRunProcessResultExit ||
-            processResult == kTriglavPlugInFilterRunProcessResultRestart) {
-            if (processResult == kTriglavPlugInFilterRunProcessResultRestart && restartRequested)
-                *restartRequested = true;
-            *result = kTriglavPlugInCallResultSuccess;
-            return;
-        }
-    }
+    *result = kTriglavPlugInCallResultSuccess;
+    if (outcome != lilith::PassOutcome::Completed) return outcome;
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     lilith::LogLine("v%s run %dx%d blocks=%d got=%d band=%d hue=%.0f sat=%.0f lum=%.0f %.0fms",
-                    lilith::VersionString(), (int)w, (int)h, done, got, st->selectedBand,
-                    params.hue[st->selectedBand], params.sat[st->selectedBand],
+                    lilith::VersionString(), layer.width, layer.height, applyCtx.calls, got,
+                    st->selectedBand, params.hue[st->selectedBand], params.sat[st->selectedBand],
                     params.lum[st->selectedBand], ms);
-    *result = kTriglavPlugInCallResultSuccess;
+    return outcome;
+}
+
+lilith::PassOutcome RunPass(void* data, bool callStart) {
+    return RunOnce(*(RunCtx*)data, callStart);
 }
 
 void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugInInt* result) {
@@ -553,26 +249,11 @@ void RunFilter(PluginState* st, TriglavPlugInServer* server, TriglavPlugInInt* r
         *result = kTriglavPlugInCallResultSuccess;
         return;
     }
-    struct RunGuard {
-        lilith::PanelState* panel;
-        explicit RunGuard(lilith::PanelState* p) : panel(p) { panel->inRun = true; }
-        ~RunGuard() { panel->inRun = false; panel->activeProcessState = 0; }
-    } guard(&st->panel);
-
-    bool callStart = true;
-    int passes = 0;
-    for (;;) {
-        st->panel.BeginPass();
-        bool restartRequested = false;
-        RunFilterOnce(st, server, result, callStart, &restartRequested);
-        callStart = false;
-        if (!restartRequested) return;
-        // 宿主若持续返回 Restart，裸 for(;;) 会一直转。
-        if (++passes >= lilith::kMaxRestartPasses) {
-            lilith::LogLine("restart limit reached (%d), stop", passes);
-            return;
-        }
-    }
+    RunCtx ctx;
+    ctx.state = st;
+    ctx.server = server;
+    ctx.result = result;
+    lilith::RunPassLoop(st->panel, &ctx, &RunPass);
 }
 
 // -----------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 # CSP 插件集合
 
-给 CLIP STUDIO PAINT EX 5.1.1.0 x64 用的滤镜/桥接插件集合，一个 git 仓库统一管理。五个插件彼此独立，共用同一套宿主约束、构建环境和文档约定。
+给 CLIP STUDIO PAINT EX 5.1.1.0 x64 用的滤镜/桥接插件集合，一个 git 仓库统一管理。插件彼此独立部署；三个滤镜共用源码级 `shared/` 层，并共用同一套宿主约束、构建环境和文档约定。
 
 ## 插件一览
 
@@ -42,8 +42,17 @@ Plugins/
 | `shared/io/` | 模块实例、DLL 目录、日志（日期时间戳 + 8 MB 轮转）、UTF-8 转换 |
 | `shared/entry/` | `DllMain`、`TriglavPluginCall` 分发、模块初始化/终止、`FilterTerminate` 日志 |
 | `shared/props/` | 声明式属性面板构建 + 回调门控（Start 阶段抑制、同轮 Modify 合并） |
+| `shared/host/` | 分块引擎：图层解析、gather/scatter、选区混合、直写快路径、Start/Continue/End 协议、整图预处理路径 |
+| `shared/tests/` | 不加载 CSP 的 mock host 与分块引擎自测 |
 
-三个滤镜（LightGrade / LutGrade / MixGrade）全部走共享层，插件自己只保留滤镜逻辑与面板项表。Ben3Cutout 只用 `shared/sdk`，其余仍是自己的实现；ColorBridge 不接共享层。
+三个滤镜（LightGrade / LutGrade / MixGrade）全部走共享层，插件自己只保留滤镜算法与面板项表。Ben3Cutout 只用 `shared/sdk`，其余仍是自己的实现；ColorBridge 不接共享层。
+
+分块引擎自测（不需要 CSP）：
+
+```bat
+shared\tests\build\compile_test.bat
+shared\tests\build\host_selftest.exe
+```
 
 `tools/`：
 
@@ -75,7 +84,7 @@ Plugins/
 
 跨插件：
 
-- `docs/plugin-dev.md`：CSP FilterPlugIn 开发经验——插件加载与 ABI、初始化顺序、属性面板、预览协议、像素读写、色彩、失败处理、崩溃坑速查、构建环境。
+- `docs/plugin-dev.md`：CSP FilterPlugIn 开发经验——插件加载与 ABI、初始化顺序、属性面板、预览协议、像素读写、色彩、失败处理、崩溃坑速查、构建环境、分块引擎与 mock host。
 - `docs/reverse-engineering.md`：逆向方法——对象定位、动态验证手段、线程与消息编组、已排除方向、稳定性与记录规范。目前只有 ColorBridge 用到。
 - `docs/archive/`：顶层过程记录与事故复盘（结论已提炼进正文，这里只留证据）。
 
@@ -89,4 +98,6 @@ Plugins/
 ## 未完成计划
 
 - 插件级遗留问题见各插件 `README.md` 的「已知限制」，不在这里重复维护。
-- 仓库层面暂无跨插件待办；新增插件放在同级目录，并在本文件表格登记。
+- `Ben3Cutout` 的外部服务版与打包版仍是两份源码，尚未收敛成「一个源 + `BEN3_BUNDLED` 开关 + 两个 DLL 目标」；它的分块读写也还没接 `shared/host`。
+- `Ben3Cutout` 与 `ColorBridge` 的 `.rc` 仍写 `CELSYS 5.1.2.0`，未统一成 `Lilith` + 各自版本（三个滤镜用 `Lilith 0.x` 已实测可加载，改这两处只需重新编译并确认菜单还在）。
+- 新增插件放在同级目录，并在本文件表格登记。

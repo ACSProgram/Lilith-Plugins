@@ -8,10 +8,10 @@
 #define LILITH_VERSION_H
 
 // Three-part: logs and README.
-#define LILITH_VERSION_STRING "0.1.4"
+#define LILITH_VERSION_STRING "0.1.5"
 // Four-part: VERSIONINFO string fields, aligned with FILEVERSION.
-#define LILITH_VERSION_STRING4 "0.1.4.0"
+#define LILITH_VERSION_STRING4 "0.1.5.0"
 // Comma form: FILEVERSION / PRODUCTVERSION.
-#define LILITH_VERSION_COMMA  0,1,4,0
+#define LILITH_VERSION_COMMA  0,1,5,0
 
 #endif

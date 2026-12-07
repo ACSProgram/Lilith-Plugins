@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-**0.1.7**，可用。分块处理大图，不设像素数上限；按钮选文件 + 强度滑杆，预览正常。
+**0.1.8**，可用。分块处理大图，不设像素数上限；按钮选文件 + 强度滑杆，预览正常。
 
 ## 功能 / 参数
 
@@ -47,12 +47,12 @@ build\compile.bat
 
 ## 实现要点
 
-- 插件壳（`DllMain`、`TriglavPluginCall` 分发、模块状态、日志、属性面板构建与回调门控）来自 `shared/io` / `shared/entry` / `shared/props`；本节只写这个插件独有的部分。
+- 插件壳（`DllMain`、`TriglavPluginCall` 分发、模块状态、日志、属性面板构建与回调门控）来自 `shared/io` / `shared/entry` / `shared/props`；分块读写来自 `shared/host`。本节只写这个插件独有的部分。
 - 解析 `.cube` 的 `LUT_1D_SIZE` / `LUT_3D_SIZE`、`DOMAIN_MIN` / `DOMAIN_MAX`、`LUT_3D_INPUT_RANGE`，忽略 `TITLE` 与注释。
 - 3D LUT 用四面体插值；载入时预生成 256³ 查找表（约 50 MB），之后逐像素只做查表和混合。强度混合表在强度改变时重建，否则跨图块复用。
 - 建表失败时自动退回逐像素插值，结果一致但慢一些。
-- 源图层和目标图层按 CSP 返回的图块对应读取、转换、写回，临时像素缓冲仅覆盖当前图块，并按图块上报处理进度。
-- 灰度层按 RGB 三通道同样值过 LUT，再取亮度（0.2126 / 0.7152 / 0.0722）写回单通道。
+- `shared/host` 负责图层解析、gather/scatter、选区混合、直写快路径与进度；本插件只提供 LUT 应用回调。临时像素缓冲仅覆盖当前图块。
+- 灰度层按 RGB 三通道同样值过 LUT，再由共享引擎只写单通道。
 - 有选区时只写选区内，边缘按选区灰度混合；alpha 不动。
 - LUT 按「路径 + 修改时间 + 文件大小」缓存，拖滑杆不重复解析；失败结果也缓存，避免预览反复解析坏文件。
 - 没选 LUT 或 LUT 无效时走「软失败」：记日志、返回成功、不写像素，让面板保持打开（返回 `Failed` 会让 CSP 直接关窗）。
@@ -65,7 +65,6 @@ build\compile.bat
 - 没有 LUT 预设列表，只能选文件。
 - 文件对话框由 CSP 滤镜面板中的已验证按钮触发。错误信息写入日志，不弹模态提示框。
 - 如果面板按钮不可用，可以把 LUT 绝对路径写进 `%LOCALAPPDATA%\Lilith-LutGrade.lastpath`（UTF-8 纯文本，一行），滤镜会直接用它。
-- 没有直写快路径：即使无选区、RGBA 直排也走「读源块 → 中间缓冲 → 写目标块」，比 LightGrade / MixGrade 多一次拷贝（待统一）。
 
 ## 自测
 
@@ -88,7 +87,7 @@ build\test\lut_selftest.exe test\identity_17.cube
 %LOCALAPPDATA%\Lilith-LutGrade.log
 ```
 
-记录初始化、LUT 载入、失败原因和处理完成状态；每行带本地日期与毫秒，单文件超过 8 MB 时滚到 `Lilith-LutGrade.log.1`。CSP 里出错时先看这个。
+记录初始化、LUT 载入、失败原因和处理完成状态；每行带本地日期与毫秒；进程启动后首次写日志时若文件已超过 8 MB，会滚到 `Lilith-LutGrade.log.1`。CSP 里出错时先看这个。
 
 ## 文档索引
 

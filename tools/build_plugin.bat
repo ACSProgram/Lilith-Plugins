@@ -51,7 +51,7 @@ if defined BP_RC (
 )
 
 cl /nologo /utf-8 /std:c++17 /W4 /LD /O2 /EHsc /DNDEBUG /D_WINDOWS /DUNICODE /D_UNICODE ^
-  /I "%REPO%\shared\sdk" /I "%REPO%\shared\io" /I "%REPO%\shared\entry" /I "%REPO%\shared\props" ^
+  /I "%REPO%\shared\sdk" /I "%REPO%\shared\io" /I "%REPO%\shared\entry" /I "%REPO%\shared\props" /I "%REPO%\shared\host" ^
   %BP_INCLUDES% %BP_DEFINES% ^
   /Fo:"%BP_OUTDIR%\\" ^
   /Fe:"%BP_OUTDIR%\%BP_NAME%.dll" ^

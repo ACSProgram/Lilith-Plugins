@@ -25,7 +25,8 @@ std::wstring LocalAppDataDir();
 void LogInit(const char* component, const char* version);
 const char* VersionString();
 
-// 每条日志带「本地日期 时间.毫秒」前缀；文件超过 kLogRotateBytes 时先改名为 <名字>.1.log。
+// 每条日志带「本地日期 时间.毫秒」前缀。
+// 进程首次写日志前检查一次：文件超过 kLogRotateBytes 就改名为 <日志文件名>.1（覆盖旧备份）。
 void LogLine(const char* fmt, ...);
 
 // 失败：写一行 ERROR 日志并把 *result 置 Failed，调用方只管 return。

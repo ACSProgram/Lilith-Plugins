@@ -12,7 +12,7 @@
 - 构建产物（dll / obj / exe / 日志 / 快照 / 模型包）不入库；各插件目录的 `.gitignore` 已覆盖，不要绕过。
 - 临时、实验性产物写在对应插件目录内，或 `F:\Programs\.Tests\ClipStudioPaint`，不要散落到项目外。
 - 共享层只能是**源码级**（`shared/*/*.cpp` 编进各插件），不产出 helper DLL：CSP 启动会加载 `PlugIn\PAINT` 下每个 DLL，多一个文件既会被当插件扫描，也让部署从 1 个 DLL 变成 2 个。
-- `shared/` 归三个滤镜共用（`sdk` / `io` / `entry` / `props`）。往里加东西的前提是**至少两个插件真的在用**；只服务一个插件的逻辑留在插件里。Ben3Cutout 目前只用 `shared/sdk`，ColorBridge 完全不接。
+- `shared/` 归三个滤镜共用（`sdk` / `io` / `entry` / `props` / `host`）。往里加东西的前提是**至少两个插件真的在用**；只服务一个插件的逻辑留在插件里。Ben3Cutout 目前只用 `shared/sdk`，ColorBridge 完全不接。`shared/tests` 只放不加载 CSP 的离线自测，不编进任何 DLL。
 
 ## 2. 变更流程
 
@@ -20,7 +20,7 @@
 - 技术取舍由 agent 判断并说明理由，只把真正影响用户目标的选择拿出来确认；不要把决策甩回给用户。
 - 改动会影响用户可见行为时，先说清方案和影响，再动手。
 - 一次只迁一个插件或一个层次；每步编译 + 离线自测通过，再由用户冒烟。
-- 改宿主协议、属性面板、分块读写前，先读 `docs/plugin-dev.md` 第 6 节「崩溃坑速查」。
+- 改宿主协议、属性面板、分块读写前，先读 `docs/plugin-dev.md` 第 8 节「崩溃坑速查」。
 
 ## 3. Git 工作流（低频提交）
 
@@ -66,6 +66,8 @@
 | `LutGrade` | `build\compile.bat`、`build\compile_test.bat` | `build\test\lut_selftest.exe` 全绿 | 文件选择回调、LUT 缓存键（路径+修改时间+大小） |
 | `MixGrade` | `build\compile.bat`、`build\compile_test.bat` | `build\mixgrade_selftest.exe` 全绿（含整体 vs 分块逐字节一致） | 枚举状态机、色相表、`GamutMapLinear` 阈值 |
 | `ColorBridge` | `bridge\build\compile_plugin.bat`、`compile_bridge.bat`、`compile_test.bat` | 编译 → 注入 → `ping`/`get`/`set` 往返 → 读回原色 → CSP `Responding=True` | 见第 7 节 |
+
+- 改动 `shared/host`：先跑 `shared\tests\build\compile_test.bat` → `shared\tests\build\host_selftest.exe` 全绿，再跑受影响插件的自测；分块路径改动还要补 mock host 用例。
 
 面板控件只用已验证组合：`Decimal + Default`（滑杆）、`Decimal + PushButton`（按钮）、`Enumeration`（下拉）。`PushButton` 必须给 min/max。`Boolean` 与 `String` 宿主行为未验证，不要在没有实测前加回生产代码。
 

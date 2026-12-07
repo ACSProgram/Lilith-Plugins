@@ -4,7 +4,7 @@ Clip Studio Paint 的滤镜插件。面板项对齐 Lightroom Classic 的「基�
 
 ## 当前状态
 
-**0.5.3**，可用。面板与预览正常，14 个滑块 + 复位按钮全部生效；分块处理大图，不设像素数上限。已知问题见「已知限制」。
+**0.5.4**，可用。面板与预览正常，14 个滑块 + 复位按钮全部生效；分块处理大图，不设像素数上限。已知问题见「已知限制」。
 
 ## 功能 / 参数
 
@@ -46,10 +46,10 @@ build\compile.bat
 
 ## 实现要点
 
-- 插件壳（`DllMain`、`TriglavPluginCall` 分发、模块状态、日志、属性面板构建与回调门控）来自 `shared/io` / `shared/entry` / `shared/props`；本节只写这个插件独有的部分。
+- 插件壳（`DllMain`、`TriglavPluginCall` 分发、模块状态、日志、属性面板构建与回调门控）来自 `shared/io` / `shared/entry` / `shared/props`；分块/整图读写来自 `shared/host`。本节只写这个插件独有的部分。
 - 管线：8bit sRGB → 32bit float 线性（256 项 LUT）→ 白平衡通道增益 → `log2(Y/0.18)` 建 1/2、1/4、1/8 金字塔 + box blur 得低频 base → 2048 点色调 LUT（全局作用于每个像素，高光/阴影只作用于 base）→ `ratio = 2^(v'-v)` 回写 RGB 保持色度 → 清晰度/纹理按频率带软压缩 → 去朦胧（1/8 层暗通道 + 3×3 min filter，99.5 分位取空气光）→ 鲜艳度/饱和度 → sRGB 编码 LUT + 4×4 Bayer 抖动。
-- **两条处理路径**：不依赖全图统计的参数（亮度、对比度、曝光、白平衡、色阶、色彩）按宿主块直接读、算、写，第一块完成即可刷新预览；纹理、清晰度、高光、阴影、去朦胧非零时才走全图路径（先建低频金字塔/空气光，再分块写回）。
-- 分块读写用 `getBlockImageProc`，每块算完立刻 `updateDestinationOffscreenRect`。
+- **两条处理路径**：不依赖全图统计的参数（亮度、对比度、曝光、白平衡、色阶、色彩）走 `RunBlockPass`，按宿主块直接读、算、写，第一块完成即可刷新预览；纹理、清晰度、高光、阴影、去朦胧非零时走 `RunPreparedPass`（先建低频金字塔/空气光，再分块写回）。
+- 两条路径的图层解析、gather/scatter、选区混合、进度与 End 协议都由 `shared/host` 处理；插件只提供调色回调。
 - 常见 RGB 四通道无选区图层在目标块内直写；非标准通道、灰度、选区走中间缓冲。
 - 核心按行块并行（最多 8 线程），复用工作线程与调色曲线缓存，不每块重建。
 
@@ -85,7 +85,7 @@ build\grade_photo.exe build\photo\src.bmp
 %LOCALAPPDATA%\Lilith-LightGrade.log
 ```
 
-以 `v<版本号>` 开头的两行（`stream run` / `full-frame run`）带图层尺寸、分块数、耗时和完整参数；其余行只有时间戳和消息。每行都带本地日期与毫秒，单文件超过 8 MB 时滚到 `Lilith-LightGrade.log.1`。CSP 里出错时先看这个。
+以 `v<版本号>` 开头的两行（`stream run` / `full-frame run`）带图层尺寸、分块数、耗时和完整参数；其余行只有时间戳和消息。每行都带本地日期与毫秒；进程启动后首次写日志时若文件已超过 8 MB，会滚到 `Lilith-LightGrade.log.1`。CSP 里出错时先看这个。
 
 ## 文档索引
 

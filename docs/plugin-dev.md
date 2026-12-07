@@ -59,17 +59,19 @@
 - 参数回调可能在 `processProc(End)` 内重入。属性变更返回 `Modify` 可触发宿主重启；只在同一处理 pass 内合并重复滑杆通知，每次 `Restart` 开始新 pass 时重置合并状态。按钮通知需单独处理，避免被合并后延迟到宿主退出对话框才执行。
 - 在 `Continue` 阶段收到 `Exit` / `Restart` 时直接结束或重跑本轮，**不要再补发 `End`**，否则宿主可能把预览阶段当成确认完成，对话框被关闭。
 - 重跑循环要有上限（例如 64 次）：宿主若持续返回 `Restart`，裸 `for(;;)` 会一直转。超限记日志并按成功返回。
+- 三个滤镜的这套协议已收进 `shared/host`：`BeginRun` 只负责首轮 `Start`，`RunBlockPass` / `RunPreparedPass` 负责块循环与 `End`，`RunPassLoop` 负责重入保护与 Restart 上限。改协议时先改这里，不要在插件里再复制一份。
 - 每块处理完立刻 `updateDestinationOffscreenRect`，预览才能按块刷新，而不是等整图算完。
 - 分块输出应与整图参考路径对比，并在非整齐块尺寸下验证坐标相关抖动相位连续；测性能时使用高精度单调时钟，避免毫秒计时器分辨率掩盖差异。
 
 ## 5. 像素读写
 
-- 用分块接口 `getBlockImageProc` 读、写同一函数直接改图层像素，四个滤镜都走这条路径。
+- 用分块接口 `getBlockImageProc` 读、写同一函数直接改图层像素，所有滤镜都走这条路径。
 - 对不依赖全图数据的效果逐块读入、处理并写回，临时像素缓冲按图块分配；避免把整图暂存后才开始输出。若算法确实需要全图统计，保留必要的预处理并在该阶段报告进度，再分块写出。
 - 多块处理不要在每块内创建/销毁线程，也不要重复构建不随图块变化的曲线或转换表；使用单次运行内复用的工作线程与派生参数缓存，并通过基准对比调节并行粒度。
 - 整幅 `getBitmapProc` / `setBitmapProc` 在 CSP 6 上单次 2.5 s 以上，而且写回不一定生效，不要再用。
 - 每次分块访问校验 rect / rowBytes / pixelBytes / channel index，越界只跳过该分块。校验选区块时取 `Intersect(selRect, blk)` 算实际交集宽高，不要用「某端点减块原点」这种可能为负的表达式。
 - **灰度层只写单通道**：`gray` 时 `dcr == dcg == dcb`，写三次等于用最后一个通道覆盖同一个字节。全图路径与分块路径必须都只写 `dcr`，否则两条路径结果不一致。
+- 分块引擎（`shared/host`）统一处理图层解析、gather/scatter、直写快路径与选区混合；插件只提供 `BlockApply` / `PrepareBuffer` 回调。直写路径与缓冲路径的输出必须逐字节一致，由 `shared/tests` 的 mock host 兜底。
 - 有选区时只写选区内；图层类型不支持（CMYK、二值、矢量、文字、3D、调整层）直接失败，不改像素。
 - 插件不能新建图层、蒙版或选区；结果是覆盖当前层，靠 CSP 撤销。
 - alpha 一般保持不动；写入前检查 NaN / Inf，异常值按 0 处理并记日志。
@@ -84,19 +86,20 @@
 
 ## 7. 失败处理与日志
 
-失败分三类，不要混：
+处理结果分四类，不要混：
 
 | 类别 | 何时用 | 行为 |
 | --- | --- | --- |
-| `Fail` | 真正的错误（接口缺失、图层类型不支持、内存不足） | 记日志、保存 `lastError`、返回 `Failed` |
+| `Fail` | 真正的错误（接口缺失、图层类型不支持、内存不足） | 记 `ERROR` 日志、返回 `Failed` |
 | `SoftSkip` | 「尚未就绪」（未选 LUT、LUT 文件无效） | 记日志、**返回成功**，保持面板打开 |
-| 静默跳过 | 单个分块布局非法 | 跳过该块、继续下一块 |
+| 空写区 | 目标层没有可写块 | 发 `End`、记日志、返回成功 |
+| 静默跳过 | 单个分块布局非法 | 记一行日志、跳过该块、继续下一块 |
 
 - 为什么不统一成 `Failed`：宿主收到 `Failed` 会直接关掉滤镜对话框。还没选文件就关窗，用户体验上等于插件坏了。
 - 不弹 MessageBox：SDK 没有提供插件调用宿主对话框的接口，官方滤镜也只返回失败。
 - 入口 `TriglavPluginCall` 外层兜 `try/catch(...)`；内部函数调用包 SEH，异常只让本次请求失败。
 - 日志写 `%LOCALAPPDATA%`，不在安装目录写任何东西。时间戳用本地日期 + 时间 + 毫秒（只用 `GetTickCount64 % 1h` 无法跨天对齐）。
-- 日志要轮转：超过 8 MB 改名为 `.1.log`。预览拖动会高频写日志，不轮转会无限增长。
+- 日志要轮转：进程首次写日志前检查一次，文件超过 8 MB 就改名为 `<日志文件名>.1`（例 `Lilith-LightGrade.log.1`，覆盖旧备份）。预览拖动会高频写日志，不轮转会无限增长；一次进程内不再二次检查，长时间预览仍可能超出配额。
 - `FilterTerminate` 至少要记一条日志，便于定位「关掉面板之后崩」。
 
 ## 8. 崩溃坑速查
@@ -133,7 +136,22 @@
 | `shared/io` | 模块实例、DLL 目录、日志（时间戳 + 8 MB 轮转）、UTF-8 转换 | 业务日志内容 |
 | `shared/entry` | `DllMain`、`TriglavPluginCall` 分发、模块初始化/终止、`FilterTerminate` 日志 | 滤镜逻辑、面板 |
 | `shared/props` | 声明式建面板（`PropItem` 表）、`PanelState` 门控（`LiveEditAllowed` / `RequestModify` / `ForceModify`） | 具体控件的业务语义 |
+| `shared/host` | 图层解析、分块 gather/scatter、选区混合、直写快路径、整图预处理、`Start/Continue/End` 协议 | 滤镜算法、参数面板语义 |
+| `shared/tests` | mock host 与分块引擎自测（不加载 CSP） | 生产代码 |
 
 - 插件通过 `lilith::Hooks()` 提供 `moduleId` / 组件名 / 版本 / 状态工厂 / 两个滤镜回调；入口函数与 `DllMain` 由 `shared/entry` 提供，插件里不要再写一遍。
 - 版本号只有一个来源：插件 `plugin/version.h` 的 `LILITH_VERSION_COMMA`，`.rc` 与源码都 include 它。`tools/check_docs.ps1` 校验它、README、CHANGELOG 三者一致。
 - 加共享层代码的前提是至少两个插件真在用；只服务一个插件的逻辑留在插件里。
+
+## 10. 分块引擎与 mock host
+
+`shared/host/lilith_host.h` 是三个滤镜共用的分块层：
+
+- `ResolveLayerPair`：读源/目标图层、尺寸、通道序与通道下标、选区；灰度判定以源图层为准。
+- `RunBlockPass`：逐块 gather → `BlockApply` → scatter，处理选区混合、alpha 不动、`updateDestinationOffscreenRect`、进度与 `End`。
+- `RunPreparedPass`：先把源层 gather 成整图缓冲，调用一次 `PrepareBuffer`，再分块 scatter；LightGrade 的局部效果走这条。
+- `RunPassLoop`：重入保护、每个 pass 重置 Modify 合并状态、Restart 上限。
+
+失败口径：图层类型不支持、选区接口缺失、内存不足 → 失败；空写区、单个分块布局非法 → 成功 + 日志；选区为空 → 失败。
+
+`shared/tests/mock_host.h` 伪造 offscreen service、filter run record、property service 与 `processProc` 脚本。`host_selftest` 用整图参考逐字节对比分块路径和整图路径，覆盖多块、非整齐块、非 0 原点、灰度、通道重排、选区 0/128/255、空块、空像素指针、非法布局、`Start`/`Continue`/`End` 的 `Restart`/`Exit` 以及连续 `Restart`。进 CSP 冒烟前必须先跑它，命令见根 `README.md`。
